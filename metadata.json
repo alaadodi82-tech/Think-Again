@@ -1,0 +1,8 @@
+{
+  "name": "ThinkAgain Adaptive Learning Platform",
+  "description": "AI-powered adaptive learning platform that helps students understand concepts deeply rather than simply memorise information.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
