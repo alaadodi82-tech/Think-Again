@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Route, Sparkles, Loader2, CheckCircle2, ArrowRight, RefreshCcw,
-  GraduationCap, FileText, Layers, Images, Mic, ClipboardList, AlertTriangle,
+  GraduationCap, FileText, Layers, Images, Mic, ClipboardList, AlertTriangle, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { Progress } from '@/components/ui';
 import TutorMarkdown from '@/components/TutorMarkdown';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { isRtlLanguage } from '@/lib/i18n';
 import { createInitialScheduleItem } from '@/lib/spaced-repetition';
 import {
@@ -44,10 +44,13 @@ export function LearningPathTool({
   const [busy, setBusy] = useState(false);
   const [adapting, setAdapting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [adaptError, setAdaptError] = useState<string | null>(null);
   const [artifact, setArtifact] = useState<SavedLearningPathArtifact | null>(initialArtifact ?? null);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [checkedStageId, setCheckedStageId] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const adaptingRef = useRef(false);
 
   useEffect(() => {
     if (initialArtifact) {
@@ -59,13 +62,16 @@ export function LearningPathTool({
   }, [initialArtifact]);
 
   const generate = async (topicOverride?: string) => {
+    if (busyRef.current) return;
     const cleanTopic = (topicOverride ?? topic).trim();
     if (!cleanTopic && !sourceText.trim()) {
       setError('Enter a topic or upload/paste study material first.');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
+    setAdaptError(null);
     try {
       const data = await postAiJson<{
         title: string;
@@ -106,10 +112,11 @@ export function LearningPathTool({
       logActivity({ kind: 'lesson', title: `Learning Path: ${saved.title}`, subject: saved.subject });
       toast({ text: `Built ${saved.stages.length}-stage roadmap for "${saved.title}"`, tone: 'success' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not generate Learning Path.';
+      const msg = formatAiErrorMessage(err, 'Could not generate Learning Path.');
       setError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -130,8 +137,8 @@ export function LearningPathTool({
     onSaved?.(updated);
   };
 
-  const checkStageQuizAndAdapt = async () => {
-    if (!artifact || !activeStage) return;
+  const checkStageQuizAndAdapt = async (allowLocalOnly = false) => {
+    if (adaptingRef.current || !artifact || !activeStage) return;
     const qs = activeStage.practiceQuestions ?? [];
     if (qs.length === 0) {
       await toggleStageComplete(activeStage.id, true);
@@ -145,8 +152,19 @@ export function LearningPathTool({
     }
     const score = Math.round((correct / qs.length) * 100);
     setCheckedStageId(activeStage.id);
+    setAdaptError(null);
+
+    if (allowLocalOnly) {
+      await toggleStageComplete(activeStage.id, score >= 70);
+      toast({
+        text: score >= 70 ? `Stage saved (${score}%).` : `Score saved (${score}%). Retry AI adaptation anytime when available.`,
+        tone: 'info',
+      });
+      return;
+    }
 
     const nextStage = artifact.stages[selectedIdx + 1];
+    adaptingRef.current = true;
     setAdapting(true);
     try {
       const adapt = await postAiJson<{
@@ -201,9 +219,12 @@ export function LearningPathTool({
         text: score >= 70 ? `Stage passed (${score}%)! Next stage tailored.` : `Scored ${score}% — added reinforcement explanation & practice.`,
         tone: score >= 70 ? 'success' : 'info',
       });
-    } catch {
-      await toggleStageComplete(activeStage.id, score >= 70);
+    } catch (err) {
+      const msg = formatAiErrorMessage(err, 'Could not run AI adaptation right now. Your answers are preserved.');
+      setAdaptError(msg);
+      toast({ text: msg, tone: 'error' });
     } finally {
+      adaptingRef.current = false;
       setAdapting(false);
     }
   };
@@ -298,7 +319,14 @@ export function LearningPathTool({
             </button>
           )}
         </div>
-        {error && <p className="text-xs text-error-300">{error}</p>}
+        {error && (
+          <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-error-300 flex items-center gap-2"><AlertTriangle size={14} className="shrink-0" /> {error}</p>
+            <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => generate()} disabled={busy}>
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {artifact && (
@@ -456,11 +484,27 @@ export function LearningPathTool({
                       )}
                     </div>
                   ))}
+                  {adaptError && (
+                    <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-3 space-y-2">
+                      <p className="text-xs text-error-300 flex items-start gap-2">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <span>{adaptError}</span>
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => checkStageQuizAndAdapt(false)} disabled={adapting}>
+                          <RefreshCw size={12} /> Retry Adaptive Check
+                        </button>
+                        <button type="button" className="btn-ghost text-xs !py-1.5" onClick={() => checkStageQuizAndAdapt(true)} disabled={adapting}>
+                          Save score locally without AI
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"
                       className="btn-primary text-xs"
-                      onClick={checkStageQuizAndAdapt}
+                      onClick={() => checkStageQuizAndAdapt(false)}
                       disabled={adapting}
                     >
                       {adapting ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
@@ -470,7 +514,7 @@ export function LearningPathTool({
                       <button
                         type="button"
                         className="btn-ghost text-xs"
-                        onClick={() => { setSelectedIdx(i => i + 1); setCheckedStageId(null); }}
+                        onClick={() => { setSelectedIdx(i => i + 1); setCheckedStageId(null); setAdaptError(null); }}
                       >
                         Next Stage <ArrowRight size={14} />
                       </button>

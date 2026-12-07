@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   FileText, Sparkles, Loader2, Save, Download, Edit3, Check, RefreshCcw,
-  Layers, Images, Mic, CalendarClock, ClipboardList, BookMarked, Lightbulb,
+  Layers, Images, Mic, CalendarClock, ClipboardList, BookMarked, Lightbulb, AlertTriangle, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import TutorMarkdown from '@/components/TutorMarkdown';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { exportSummaryAsPdf } from '@/lib/export-utils';
 import { isRtlLanguage } from '@/lib/i18n';
 import { createInitialScheduleItem } from '@/lib/spaced-repetition';
@@ -60,6 +60,8 @@ export function SmartSummaryTool({
   const [error, setError] = useState<string | null>(null);
   const [artifact, setArtifact] = useState<SavedSummaryArtifact | null>(initialArtifact ?? null);
   const [draftMarkdown, setDraftMarkdown] = useState(initialArtifact?.fullMarkdown ?? '');
+  const busyRef = useRef(false);
+  const lastAutoSignalRef = useRef<number>(0);
 
   useEffect(() => {
     if (initialArtifact) {
@@ -71,11 +73,13 @@ export function SmartSummaryTool({
   }, [initialArtifact]);
 
   const generate = async () => {
+    if (busyRef.current) return;
     const cleanTopic = topic.trim();
     if (!cleanTopic && !sourceText.trim()) {
       setError('Enter a topic or upload/paste study material first.');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setEditing(false);
@@ -118,16 +122,23 @@ export function SmartSummaryTool({
       logActivity({ kind: 'lesson', title: `Smart summary: ${saved.title}`, subject: saved.subject });
       toast({ text: `Generated & saved summary for "${saved.title}"`, tone: 'success' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not generate Smart Summary.';
+      const msg = formatAiErrorMessage(err, 'Could not generate Smart Summary.');
       setError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   useEffect(() => {
-    if (autoGenerateSignal && autoGenerateSignal > 0 && (topic.trim() || sourceText.trim())) {
+    if (
+      autoGenerateSignal &&
+      autoGenerateSignal > 0 &&
+      autoGenerateSignal !== lastAutoSignalRef.current &&
+      (topic.trim() || sourceText.trim())
+    ) {
+      lastAutoSignalRef.current = autoGenerateSignal;
       generate();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -227,7 +238,14 @@ export function SmartSummaryTool({
           )}
         </div>
 
-        {error && <p className="mt-3 text-xs text-error-300">{error}</p>}
+        {error && (
+          <div className="mt-3 rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-error-300 flex items-center gap-2"><AlertTriangle size={14} className="shrink-0" /> {error}</p>
+            <button type="button" className="btn-secondary text-xs !py-1.5" onClick={generate} disabled={busy}>
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {artifact && (

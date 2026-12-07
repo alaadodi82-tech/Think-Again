@@ -2,80 +2,112 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: dark;
+  --ta-bg: 16 11 32;
+  --ta-bg2: 22 15 38;
+  --ta-card: 24 17 42;
+  --ta-card2: 33 23 53;
+  --ta-panel: 48 32 77;
+  --ta-text: 255 255 255;
+  --ta-body: 229 224 237;
+  --ta-muted: 189 176 208;
+  --ta-border: rgba(255, 255, 255, 0.10);
+  --ta-border-strong: rgba(255, 255, 255, 0.16);
+  --ta-subtle: rgba(255, 255, 255, 0.05);
+  --ta-subtle-strong: rgba(255, 255, 255, 0.10);
+  --ta-hover: rgba(255, 255, 255, 0.06);
+  --ta-track: rgba(255, 255, 255, 0.08);
+  --ta-accent-text: #B69AEF;
+  --ta-accent-soft-text: #C9B8EC;
+  --ta-success-text: #7BE2B0;
+  --ta-warning-text: #FFCE7A;
+  --ta-error-text: #F58FA0;
+  --ta-card-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
+  --ta-panel-shadow: 0 10px 40px rgba(0, 0, 0, 0.35);
+  --ta-glow-shadow: 0 0 24px rgba(118, 82, 200, 0.45);
+  --ta-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23BDB0D0' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+html.light {
+  color-scheme: light;
+  --ta-bg: 246 243 251;
+  --ta-bg2: 249 247 253;
+  --ta-card: 255 255 255;
+  --ta-card2: 242 236 250;
+  --ta-panel: 235 226 248;
+  --ta-text: 31 21 55;
+  --ta-body: 53 42 82;
+  --ta-muted: 96 84 128;
+  --ta-border: rgba(36, 26, 62, 0.12);
+  --ta-border-strong: rgba(36, 26, 62, 0.20);
+  --ta-subtle: rgba(118, 82, 200, 0.07);
+  --ta-subtle-strong: rgba(118, 82, 200, 0.13);
+  --ta-hover: rgba(118, 82, 200, 0.08);
+  --ta-track: rgba(118, 82, 200, 0.14);
+  --ta-accent-text: #5B38B3;
+  --ta-accent-soft-text: #6443AE;
+  --ta-success-text: #157347;
+  --ta-warning-text: #9A5804;
+  --ta-error-text: #B8253E;
+  --ta-card-shadow: 0 2px 10px rgba(36, 26, 62, 0.07);
+  --ta-panel-shadow: 0 12px 32px rgba(36, 26, 62, 0.12);
+  --ta-glow-shadow: 0 4px 16px rgba(118, 82, 200, 0.25);
+  --ta-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23605480' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
 @layer base {
   html {
     -webkit-font-smoothing: antialiased;
+    background-color: rgb(var(--ta-bg));
+    color: rgb(var(--ta-body));
   }
   body {
-    @apply font-sans bg-ink-bg text-ink-body leading-relaxed;
-  }
-  html.light body {
-    @apply bg-light-bg text-light-text;
+    @apply font-sans bg-ink-bg text-ink-body leading-relaxed transition-colors duration-200;
   }
   h1, h2, h3, h4 {
     @apply text-ink-text leading-tight;
   }
-  html.light h1,
-  html.light h2,
-  html.light h3,
-  html.light h4 {
-    @apply text-light-heading;
-  }
   ::selection {
-    background: rgba(118, 82, 200, 0.5);
+    background: rgba(118, 82, 200, 0.45);
     color: #fff;
   }
   input, textarea, select, button {
     font: inherit;
   }
+  select option {
+    background-color: rgb(var(--ta-card));
+    color: rgb(var(--ta-text));
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: rgb(var(--ta-muted));
+    opacity: 0.85;
+  }
   input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {
-    outline: 2px solid rgba(182, 154, 239, 0.7);
+    outline: 2px solid rgba(118, 82, 200, 0.65);
     outline-offset: 2px;
   }
 }
 
 @layer components {
   .card {
-    @apply rounded-2xl border border-white/10 bg-ink-card shadow-card transition-colors;
-  }
-  html.light .card {
-    @apply border-light-border bg-light-card shadow-soft;
+    @apply rounded-2xl bg-ink-card shadow-card transition-colors;
+    border: 1px solid var(--ta-border);
   }
   .card-hover {
-    @apply hover:border-primary-300/50 hover:bg-ink-card2 transition-all duration-200;
-  }
-  html.light .card-hover {
-    @apply hover:border-primary-300 hover:bg-primary-50;
+    @apply hover:border-primary-400/50 hover:bg-ink-card2 transition-all duration-200;
   }
   .panel {
-    @apply rounded-2xl border border-white/10 bg-ink-panel;
-  }
-  html.light .panel {
-    @apply border-light-border bg-light-panel;
+    @apply rounded-2xl bg-ink-panel;
+    border: 1px solid var(--ta-border);
   }
   .surface-sub {
-    @apply rounded-xl border border-white/10 bg-ink-bg2 transition-colors;
-  }
-  html.light .surface-sub {
-    @apply border-light-border bg-light-bg2;
+    @apply rounded-xl bg-ink-bg2 transition-colors;
+    border: 1px solid var(--ta-border);
   }
   .hairline {
-    @apply border-white/10;
-  }
-  html.light .hairline {
-    @apply border-light-border;
-  }
-  html.light .text-ink-muted {
-    color: #6F6390;
-  }
-  html.light .text-ink-body {
-    color: #3A3054;
-  }
-  html.light .text-ink-text {
-    color: #241A3E;
-  }
-  html.light .bg-ink-bg2 {
-    background-color: #FDFCFE;
+    border-color: var(--ta-border);
   }
   .btn {
     @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none;
@@ -84,51 +116,100 @@
     @apply btn bg-primary-500 text-white hover:bg-primary-400 shadow-glow;
   }
   .btn-secondary {
-    @apply btn border border-primary-300/40 bg-primary-500/15 text-primary-300 hover:bg-primary-500/25;
+    @apply btn border border-primary-400/35 bg-primary-500/15 hover:bg-primary-500/25;
+    color: var(--ta-accent-text);
   }
   html.light .btn-secondary {
-    @apply border-primary-200 bg-primary-100 text-primary-700 hover:bg-primary-200;
+    @apply border-primary-300 bg-primary-100 hover:bg-primary-200;
   }
   .btn-ghost {
-    @apply btn border border-white/15 text-ink-body hover:bg-white/5 hover:text-white;
+    @apply btn text-ink-body hover:text-ink-text;
+    border: 1px solid var(--ta-border-strong);
   }
-  html.light .btn-ghost {
-    @apply border-light-border text-light-text hover:bg-light-card2;
+  .btn-ghost:hover {
+    background-color: var(--ta-hover);
   }
   .input {
-    @apply w-full rounded-xl border border-white/10 bg-ink-bg2 px-4 py-2.5 text-sm text-white placeholder-ink-muted transition-colors focus:border-primary-300 focus:outline-none;
+    @apply w-full rounded-xl bg-ink-bg2 px-4 py-2.5 text-sm text-ink-text placeholder-ink-muted transition-colors focus:border-primary-400 focus:outline-none;
+    border: 1px solid var(--ta-border);
   }
   html.light .input {
-    @apply border-light-border bg-white text-light-heading placeholder-light-muted;
+    background-color: #ffffff;
   }
   .select {
     @apply input appearance-none pr-9 cursor-pointer;
+    background-image: var(--ta-select-chevron);
+    background-repeat: no-repeat;
+    background-position: right 0.75rem center;
+    background-size: 16px 16px;
+  }
+  html[dir="rtl"] .select {
+    @apply pl-9 pr-4;
+    background-position: left 0.75rem center;
   }
   .label {
     @apply mb-1.5 block text-xs font-semibold uppercase tracking-wide text-ink-muted;
-  }
-  html.light .label {
-    @apply text-light-muted;
   }
   .chip {
     @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold;
   }
   .skeleton {
-    @apply animate-pulse rounded-lg bg-white/10;
-  }
-  html.light .skeleton {
-    @apply bg-primary-100;
+    @apply animate-pulse rounded-lg;
+    background-color: var(--ta-subtle-strong);
   }
   .text-gradient {
     @apply bg-clip-text text-transparent bg-gradient-to-r from-primary-300 via-primary-200 to-primary-300;
   }
+  html.light .text-gradient {
+    @apply from-primary-700 via-primary-500 to-primary-700;
+  }
+}
+
+/* Global light-mode safety overrides for utility classes & dynamically generated components */
+html.light .border-white\/10,
+html.light .border-white\/15,
+html.light .border-white\/20 {
+  border-color: var(--ta-border) !important;
+}
+html.light .bg-white\/5 {
+  background-color: var(--ta-subtle) !important;
+}
+html.light .bg-white\/10 {
+  background-color: var(--ta-subtle-strong) !important;
+}
+html.light .hover\:bg-white\/5:hover,
+html.light .hover\:bg-white\/10:hover {
+  background-color: var(--ta-hover) !important;
+}
+html.light .text-primary-300,
+html.light .text-primary-200 {
+  color: var(--ta-accent-text) !important;
+}
+html.light .hover\:text-primary-300:hover,
+html.light .hover\:text-primary-200:hover {
+  color: var(--ta-accent-soft-text) !important;
+}
+html.light .group:hover .group-hover\:text-primary-300 {
+  color: var(--ta-accent-text) !important;
+}
+html.light .text-success-300 {
+  color: var(--ta-success-text) !important;
+}
+html.light .text-warning-300 {
+  color: var(--ta-warning-text) !important;
+}
+html.light .text-error-300 {
+  color: var(--ta-error-text) !important;
+}
+html.light .text-white\/20 {
+  color: rgba(36, 26, 62, 0.22) !important;
 }
 
 @layer utilities {
   .scrollbar-thin::-webkit-scrollbar { width: 6px; height: 6px; }
-  .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(182,154,239,0.3); border-radius: 6px; }
+  .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(182,154,239,0.35); border-radius: 6px; }
   .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
-  .light .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(118,82,200,0.3); }
+  html.light .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(118,82,200,0.30); }
 }
 
 html[dir="rtl"] body {

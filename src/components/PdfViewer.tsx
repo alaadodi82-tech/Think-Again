@@ -3,7 +3,8 @@ import {
   X, ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Maximize, Minimize,
   Search, Loader2, AlertTriangle, RotateCcw, FileText,
 } from 'lucide-react';
-import { downloadTextbook, getPdfjs, type TextbookRecord } from '@/lib/textbooks';
+import { supabase } from '@/lib/supabase';
+import { createPdfLoadingParams, downloadTextbook, getPdfjs, type TextbookRecord } from '@/lib/textbooks';
 
 const ZOOM_STEPS = [0.5, 0.65, 0.8, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const BASE_WIDTH = 800;
@@ -38,6 +39,7 @@ export default function PdfViewer({
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const renderTask = useRef<{ cancel: () => void; promise: Promise<unknown> } | null>(null);
+  const docRef = useRef<import('pdfjs-dist').PDFDocumentProxy | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const matchesRef = useRef<Array<{ page: number; snippet: string }>>([]);
   const searchSeq = useRef(0);
@@ -46,16 +48,41 @@ export default function PdfViewer({
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    if (docRef.current) {
+      await docRef.current.destroy().catch(() => undefined);
+      docRef.current = null;
+    }
     setDoc(null);
     try {
-      const [pdfjsLib, file] = await Promise.all([getPdfjs(), downloadTextbook(book)]);
-      let pdf: object;
-      try {
-        pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-      } catch {
-        throw new Error('bad pdf');
+      const pdfjsLib = await getPdfjs();
+      let pdf: import('pdfjs-dist').PDFDocumentProxy;
+      if (!supabase) {
+        const fileUrl = `/api/user/textbooks/${encodeURIComponent(book.id)}/file`;
+        const probe = await fetch(fileUrl, {
+          method: 'GET',
+          credentials: 'include',
+          headers: { Range: 'bytes=0-1023' },
+        });
+        if (!probe.ok && probe.status !== 206) {
+          throw new Error(`The file for "${book.title}" is missing from storage. Re-upload it to preview.`);
+        }
+        try {
+          const params = await createPdfLoadingParams(fileUrl, pdfjsLib);
+          pdf = await pdfjsLib.getDocument(params).promise;
+        } catch {
+          throw new Error('bad pdf');
+        }
+      } else {
+        const file = await downloadTextbook(book);
+        try {
+          const params = await createPdfLoadingParams(file, pdfjsLib);
+          pdf = await pdfjsLib.getDocument(params).promise;
+        } catch {
+          throw new Error('bad pdf');
+        }
       }
-      const n = (pdf as { numPages: number }).numPages;
+      docRef.current = pdf;
+      const n = pdf.numPages;
       setDoc(pdf);
       setNumPages(n);
       setPage(p => Math.min(p, n));
@@ -66,18 +93,27 @@ export default function PdfViewer({
     }
   }, [book]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+    return () => {
+      if (docRef.current) {
+        docRef.current.destroy().catch(() => undefined);
+        docRef.current = null;
+      }
+    };
+  }, [load]);
 
   // Render the current page onto the canvas.
   useEffect(() => {
     if (!doc) return;
     let cancelled = false;
     (async () => {
+      let pdfPage: import('pdfjs-dist').PDFPageProxy | null = null;
       try {
         await getPdfjs();
         const pdf = doc as import('pdfjs-dist').PDFDocumentProxy;
         renderTask.current?.cancel();
-        const pdfPage = await pdf.getPage(page);
+        pdfPage = await pdf.getPage(page);
         if (cancelled) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const viewport = pdfPage.getViewport({ scale: scale * dpr });
@@ -91,6 +127,8 @@ export default function PdfViewer({
       } catch (e) {
         const name = (e as { name?: string }).name;
         if (name !== 'RenderingCancelledException' && !cancelled) setError({ kind: 'corrupted', message: `This page could not be rendered: ${e instanceof Error ? e.message : 'unknown error'}` });
+      } finally {
+        pdfPage?.cleanup();
       }
     })();
     return () => { cancelled = true; };
@@ -134,8 +172,13 @@ export default function PdfViewer({
     const matches: Array<{ page: number; snippet: string }> = [];
     for (let i = 1; i <= pdf.numPages; i++) {
       const pdfPage = await pdf.getPage(i);
-      const content = await pdfPage.getTextContent();
-      const text = content.items.map(it => ('str' in it ? it.str : '')).join(' ');
+      let text = '';
+      try {
+        const content = await pdfPage.getTextContent();
+        text = content.items.map(it => ('str' in it ? it.str : '')).join(' ');
+      } finally {
+        pdfPage.cleanup();
+      }
       const lower = text.toLowerCase();
       let at = lower.indexOf(needle);
       while (at !== -1 && matches.length < 50) {
@@ -143,6 +186,9 @@ export default function PdfViewer({
         at = lower.indexOf(needle, at + needle.length);
       }
       if (seq !== searchSeq.current) return; // a newer search superseded this one
+      if (i % 15 === 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
     }
     matchesRef.current = matches;
     if (seq !== searchSeq.current) return;

@@ -101,10 +101,18 @@ function isSimpleSocialMessage(msg: string): boolean {
   return /^(hi|hey|hello|hiya|yo|salam|marhaba|bonjour|hola|hallo|thanks|thank you|thx|shukran|merci|gracias|danke|bye|goodbye|how are you|wyd|sup|ok|okay|cool|nice|great|got it)[?!.\s]*$/i.test(clean);
 }
 
-function isResearchHeavyQuery(msg: string, mode: string, style?: string): boolean {
+function isResearchHeavyQuery(msg: string, mode: string, style?: string, hasTextbook?: boolean): boolean {
   if (style) return false;
-  if (mode === 'Explore Mode') return true;
-  return /\b(research|latest|recent|study|studies|evidence|history of|development of|discovery|discoveries|current|today|202\d|sources?|citation|cite|paper|journal|compare theories|beyond)\b/i.test(msg);
+  const trimmed = msg.trim();
+  const explicitResearch = /\b(research|latest|recent|study|studies|evidence|history of|development of|discovery|discoveries|current|today|202\d|sources?|citation|cite|paper|journal|compare theories|beyond)\b/i.test(trimmed);
+  if (explicitResearch) return true;
+  if (mode === 'Explore Mode') {
+    if (hasTextbook && trimmed.length < 40) return false;
+    // Skip expensive web-search tool on short conversational follow-ups
+    const isShortFollowUp = /^(why|how|continue|more|example|examples|simplify|simpler|explain again|clarify|what do you mean|really|go on)[?!.\s]*$/i.test(trimmed);
+    return !isShortFollowUp && trimmed.length >= 12;
+  }
+  return false;
 }
 
 const NAVIGATION_RULES: { re: RegExp; page: NonNullable<TutorResponsePayload['action']>['page']; label: string }[] = [
@@ -222,8 +230,8 @@ function buildSystemInstruction(input: TutorRequestPayload): string {
       '',
       `## Attached Student Textbook Context ("${input.textbook.title}")`,
       `Use these excerpts from the student's uploaded textbook as primary curriculum context when relevant, while still explaining clearly and verifying accuracy:`,
-      ...input.textbook.chunks.map((c, idx) =>
-        `[Excerpt ${idx + 1}${c.chapter ? ` · ${c.chapter}` : ''} · pp. ${c.page_start}-${c.page_end}]\n${c.content.slice(0, 1800)}`
+      ...input.textbook.chunks.slice(0, 3).map((c, idx) =>
+        `[Excerpt ${idx + 1}${c.chapter ? ` · ${c.chapter}` : ''} · pp. ${c.page_start}-${c.page_end}]\n${c.content.slice(0, 1200)}`
       ),
     );
   }
@@ -232,12 +240,13 @@ function buildSystemInstruction(input: TutorRequestPayload): string {
 }
 
 function buildConversationContents(history: TutorHistoryTurn[], currentMessage: string): Content[] {
-  const recent = history.slice(-14);
+  const recent = history.slice(-10);
   const contents: Content[] = [];
 
   for (const turn of recent) {
-    const cleanText = typeof turn.text === 'string' ? turn.text.trim() : '';
-    if (!cleanText) continue;
+    const rawText = typeof turn.text === 'string' ? turn.text.trim() : '';
+    if (!rawText) continue;
+    const cleanText = rawText.length > 1800 ? `${rawText.slice(0, 1800)}…` : rawText;
     const role: 'user' | 'model' = turn.from === 'me' ? 'user' : 'model';
 
     // Gemini generateContent requires history to start with a user turn
@@ -413,7 +422,12 @@ function parseRetryDelayMs(err: unknown): number | null {
   const match = msg.match(/retry(?:\s+in|\s*Delay["']?\s*[:=]\s*["']?)(\d+(?:\.\d+)?)s/i);
   if (!match) return null;
   const ms = Math.round(Number(match[1]) * 1000);
-  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 3000) : null;
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+function isHardQuotaMessage(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : '';
+  return /exceeded your current quota|daily limit|quota.*billing|limit:\s*0/i.test(msg);
 }
 
 function isQuotaExhaustedErr(err: unknown): boolean {
@@ -422,10 +436,99 @@ function isQuotaExhaustedErr(err: unknown): boolean {
   return status === 429 || /RESOURCE_EXHAUSTED|quota/i.test(msg);
 }
 
-export async function generateWithRetry(
+function isServiceBusyErr(err: unknown): boolean {
+  const status = getErrStatus(err);
+  const msg = err instanceof Error ? err.message : '';
+  return status === 503 || /UNAVAILABLE|overloaded|high demand|temporarily busy/i.test(msg);
+}
+
+function isTimeoutErr(err: unknown): boolean {
+  const status = getErrStatus(err);
+  const msg = err instanceof Error ? err.message : '';
+  return (
+    (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) ||
+    status === 504 ||
+    status === 408 ||
+    /DEADLINE_EXCEEDED|timed out|timeout|aborted/i.test(msg)
+  );
+}
+
+function jitterMs(base: number): number {
+  return base + Math.floor(Math.random() * 350);
+}
+
+let primaryBusyUntil = 0;
+let quotaExhaustedUntil = 0;
+
+function makeQuotaCooldownError(remainingMs: number): Error & { statusCode: number; code: string; retryAfterSeconds: number } {
+  const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const err = new Error(
+    `The Gemini AI free-tier quota is temporarily unavailable. Please wait about ${retryAfterSeconds} seconds and try again.`,
+  ) as Error & { statusCode: number; code: string; retryAfterSeconds: number };
+  err.statusCode = 429;
+  err.code = 'RESOURCE_EXHAUSTED';
+  err.retryAfterSeconds = retryAfterSeconds;
+  return err;
+}
+
+const inFlightAiTasks = new Map<string, Promise<unknown>>();
+const aiResponseCache = new Map<string, { value: unknown; expiresAt: number }>();
+const MAX_CACHE_ENTRIES = 60;
+
+export function stableCacheKey(scope: string, payload: unknown): string {
+  const normalize = (val: unknown): unknown => {
+    if (Array.isArray(val)) return val.map(normalize);
+    if (val && typeof val === 'object') {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(val as Record<string, unknown>).sort()) {
+        const entry = (val as Record<string, unknown>)[key];
+        if (entry !== undefined) sorted[key] = normalize(entry);
+      }
+      return sorted;
+    }
+    return val;
+  };
+  return `${scope}:${JSON.stringify(normalize(payload))}`;
+}
+
+export async function runCoalescedAiTask<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inFlightAiTasks.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const promise = fn().finally(() => {
+    inFlightAiTasks.delete(key);
+  });
+  inFlightAiTasks.set(key, promise);
+  return promise;
+}
+
+export async function runCachedAiTask<T>(
+  key: string,
+  ttlMs: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const now = Date.now();
+  const cached = aiResponseCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.value as T;
+  }
+  if (cached) aiResponseCache.delete(key);
+
+  return runCoalescedAiTask(key, async () => {
+    const result = await fn();
+    if (aiResponseCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = aiResponseCache.keys().next().value;
+      if (oldestKey !== undefined) aiResponseCache.delete(oldestKey);
+    }
+    aiResponseCache.set(key, { value: result, expiresAt: Date.now() + ttlMs });
+    return result;
+  });
+}
+
+async function attemptModelWithRetries(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  maxRetries = 2,
+  maxRetries: number,
+  baseDelayMs: number,
 ): Promise<GenerateContentResponse> {
   let attempt = 0;
   let lastErr: unknown;
@@ -436,41 +539,106 @@ export async function generateWithRetry(
       lastErr = err;
       const status = getErrStatus(err);
       const isQuota = isQuotaExhaustedErr(err);
-      const errMsg = err instanceof Error ? err.message : '';
-      const isTimeout = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError' || status === 504 || /DEADLINE_EXCEEDED|timed out|timeout/i.test(errMsg));
-      const retryable = !isTimeout && (status === 503 || status === 500 || status === undefined || (isQuota && attempt === 0));
+      const isTimeout = isTimeoutErr(err);
+      const parsedDelay = parseRetryDelayMs(err);
+      const shortRateLimit = isQuota && !isHardQuotaMessage(err) && parsedDelay !== null && parsedDelay <= 3000;
+      const isAuth =
+        status === 403 ||
+        status === 401 ||
+        /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(err instanceof Error ? err.message : '');
+      const retryable =
+        !isAuth &&
+        !isTimeout &&
+        (status === 503 || status === 500 || status === undefined || isServiceBusyErr(err) || (shortRateLimit && attempt === 0));
       if (!retryable || attempt === maxRetries) break;
-      const delayMs = isQuota ? (parseRetryDelayMs(err) ?? 1000) : 600 * Math.pow(2, attempt);
+      const delayMs = shortRateLimit && parsedDelay
+        ? parsedDelay
+        : jitterMs(baseDelayMs * Math.pow(2, attempt));
       await new Promise(resolve => setTimeout(resolve, delayMs));
       attempt++;
     }
   }
+  throw lastErr;
+}
 
-  // If primary free-tier model hit quota/429, transient 503, or 504/DEADLINE_EXCEEDED, try secondary free-tier model once
-  const lastStatus = getErrStatus(lastErr);
-  const lastMsg = lastErr instanceof Error ? lastErr.message : '';
+export async function generateWithRetry(
+  ai: GoogleGenAI,
+  params: Parameters<GoogleGenAI['models']['generateContent']>[0],
+  maxRetries = 1,
+): Promise<GenerateContentResponse> {
+  const now = Date.now();
+  if (now < quotaExhaustedUntil) {
+    throw makeQuotaCooldownError(quotaExhaustedUntil - now);
+  }
+
+  const canTryPrimary = params.model !== MODEL_NAME || now >= primaryBusyUntil;
+  let lastErr: unknown;
+
+  if (canTryPrimary) {
+    try {
+      const res = await attemptModelWithRetries(ai, params, Math.min(maxRetries, 1), 650);
+      quotaExhaustedUntil = 0;
+      return res;
+    } catch (err) {
+      lastErr = err;
+      const status = getErrStatus(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Gemini] Primary model (${String(params.model)}) failed (status=${status ?? 'none'}): ${msg.slice(0, 180)}`);
+    }
+  }
+
   const shouldFallback =
+    !canTryPrimary ||
     isQuotaExhaustedErr(lastErr) ||
-    lastStatus === 503 ||
-    lastStatus === 504 ||
-    /DEADLINE_EXCEEDED|timed out|timeout/i.test(lastMsg);
+    isServiceBusyErr(lastErr) ||
+    isTimeoutErr(lastErr) ||
+    getErrStatus(lastErr) === 500 ||
+    getErrStatus(lastErr) === 404 ||
+    getErrStatus(lastErr) === undefined;
 
   if (params.model === MODEL_NAME && shouldFallback) {
+    const { tools: _ignoredTools, abortSignal: _ignoredAbort, httpOptions: _ignoredHttp, ...restConfig } =
+      (params.config ?? {}) as Record<string, unknown>;
+    void _ignoredTools;
+    void _ignoredAbort;
+    void _ignoredHttp;
+
+    const primaryWasQuota = isQuotaExhaustedErr(lastErr);
     try {
-      const { tools: _ignoredTools, abortSignal: _ignoredAbort, httpOptions: _ignoredHttp, ...restConfig } = (params.config ?? {}) as Record<string, unknown>;
-      void _ignoredTools;
-      void _ignoredAbort;
-      void _ignoredHttp;
-      return await ai.models.generateContent({
-        ...params,
-        model: FALLBACK_MODEL_NAME,
-        config: {
-          ...restConfig,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      const res = await attemptModelWithRetries(
+        ai,
+        {
+          ...params,
+          model: FALLBACK_MODEL_NAME,
+          config: {
+            ...restConfig,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            httpOptions: { timeout: primaryWasQuota ? 12000 : 20000 },
+          },
         },
-      });
+        primaryWasQuota ? 0 : 1,
+        750,
+      );
+      quotaExhaustedUntil = 0;
+      if (canTryPrimary && (isServiceBusyErr(lastErr) || isTimeoutErr(lastErr))) {
+        primaryBusyUntil = Date.now() + 30_000;
+      }
+      return res;
     } catch (fallbackErr) {
-      // Surface the original or fallback quota error cleanly
+      const fbStatus = getErrStatus(fallbackErr);
+      const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+      console.warn(`[Gemini] Fallback model (${FALLBACK_MODEL_NAME}) failed (status=${fbStatus ?? 'none'}): ${fbMsg.slice(0, 180)}`);
+      if (isQuotaExhaustedErr(fallbackErr) || primaryWasQuota) {
+        const parsedMs = parseRetryDelayMs(fallbackErr) ?? parseRetryDelayMs(lastErr) ?? 20_000;
+        const cooldownMs = Math.min(45_000, Math.max(15_000, parsedMs));
+        quotaExhaustedUntil = Date.now() + cooldownMs;
+        if (isQuotaExhaustedErr(fallbackErr)) {
+          throw makeQuotaCooldownError(cooldownMs);
+        }
+      }
+      if (primaryWasQuota && !isQuotaExhaustedErr(fallbackErr)) {
+        throw lastErr;
+      }
       throw fallbackErr ?? lastErr;
     }
   }
@@ -480,16 +648,34 @@ export async function generateWithRetry(
 
 export async function runTutorChat(payload: TutorRequestPayload): Promise<TutorResponsePayload> {
   const message = payload.message.trim();
-  const ai = getAiClient();
-  const socialOnly = isSimpleSocialMessage(message) && !payload.style;
-  const researchHeavy = isResearchHeavyQuery(message, payload.mode ?? 'Curriculum Mode', payload.style);
+  const dedupeKey = stableCacheKey('tutor', {
+    message,
+    subject: payload.subject,
+    topic: payload.topic,
+    mode: payload.mode,
+    style: payload.style,
+    responseLanguage: payload.responseLanguage,
+    historyLen: payload.history?.length ?? 0,
+    lastTurn: payload.history?.[payload.history.length - 1]?.text?.slice(0, 120) ?? '',
+    book: payload.textbook?.title ?? '',
+  });
 
-  const thinkingLevel = researchHeavy
-    ? ThinkingLevel.MEDIUM
-    : ThinkingLevel.LOW;
+  return runCoalescedAiTask(dedupeKey, async () => {
+    const ai = getAiClient();
+    const socialOnly = isSimpleSocialMessage(message) && !payload.style;
+    const researchHeavy = isResearchHeavyQuery(
+      message,
+      payload.mode ?? 'Curriculum Mode',
+      payload.style,
+      Boolean(payload.textbook?.chunks?.length),
+    );
 
-  const systemInstruction = buildSystemInstruction(payload);
-  const contents = buildConversationContents(payload.history ?? [], message);
+    const thinkingLevel = researchHeavy
+      ? ThinkingLevel.MEDIUM
+      : ThinkingLevel.LOW;
+
+    const systemInstruction = buildSystemInstruction(payload);
+    const contents = buildConversationContents(payload.history ?? [], message);
 
   let response: GenerateContentResponse;
   let extracted: ExtractedGeminiText;
@@ -501,7 +687,7 @@ export async function runTutorChat(payload: TutorRequestPayload): Promise<TutorR
       config: {
         systemInstruction,
         thinkingConfig: { thinkingLevel },
-        httpOptions: { timeout: 20000 },
+        httpOptions: { timeout: 18000 },
       },
     });
     extracted = extractGeminiText(response);
@@ -514,18 +700,17 @@ export async function runTutorChat(payload: TutorRequestPayload): Promise<TutorR
           systemInstruction,
           thinkingConfig: { thinkingLevel },
           tools: [{ googleSearch: {} }],
-          httpOptions: { timeout: 20000 },
+          httpOptions: { timeout: 18000 },
         },
       });
       extracted = extractGeminiText(response);
     } catch (err) {
       const status = getErrStatus(err);
       const msg = err instanceof Error ? err.message : '';
-      // Do not bypass invalid-key / auth failures or already-exhausted quota after model fallback
       const isAuthFailure =
         status === 403 ||
         /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(msg);
-      if (isAuthFailure || isQuotaExhaustedErr(err)) throw err;
+      if (isAuthFailure || isQuotaExhaustedErr(err) || isServiceBusyErr(err)) throw err;
 
       response = await generateWithRetry(ai, {
         model: MODEL_NAME,
@@ -533,7 +718,7 @@ export async function runTutorChat(payload: TutorRequestPayload): Promise<TutorR
         config: {
           systemInstruction,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          httpOptions: { timeout: 20000 },
+          httpOptions: { timeout: 18000 },
         },
       });
       extracted = extractGeminiText(response);
@@ -547,7 +732,7 @@ export async function runTutorChat(payload: TutorRequestPayload): Promise<TutorR
         config: {
           systemInstruction,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          httpOptions: { timeout: 20000 },
+          httpOptions: { timeout: 18000 },
         },
       });
       extracted = extractGeminiText(response);
@@ -560,16 +745,17 @@ export async function runTutorChat(payload: TutorRequestPayload): Promise<TutorR
     throw err;
   }
 
-  const { sources, searchQueries } = extractVerifiedSources(response);
-  const action = detectNavigationAction(message) ?? null;
-  const topic = inferTopicFromMessage(message, payload.topic);
+    const { sources, searchQueries } = extractVerifiedSources(response);
+    const action = detectNavigationAction(message) ?? null;
+    const topic = inferTopicFromMessage(message, payload.topic);
 
-  return {
-    text: extracted.text,
-    topic,
-    sources,
-    searchQueries,
-    researched: sources.length > 0 || searchQueries.length > 0,
-    action,
-  };
+    return {
+      text: extracted.text,
+      topic,
+      sources,
+      searchQueries,
+      researched: sources.length > 0 || searchQueries.length > 0,
+      action,
+    };
+  });
 }

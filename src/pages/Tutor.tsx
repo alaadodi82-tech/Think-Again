@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Bot, Send, Paperclip, Lightbulb, Home, Image as ImageIcon, Footprints,
   SlidersHorizontal, Stethoscope, CheckCircle2, AlertTriangle, XCircle, HelpCircle,
-  ArrowRight, Sparkles, Globe, ExternalLink, BookOpen, X, Loader2,
+  ArrowRight, Sparkles, Globe, ExternalLink, BookOpen, X, Loader2, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageHeader, Tabs } from '@/components/ui';
@@ -11,6 +11,7 @@ import { aiDiagnosis, explanationStyles, subjectOptions } from '@/lib/content';
 import { extractTopic, type AiTurn } from '@/lib/intent';
 import { loadTextbooks, retrieveChunks, type TextbookRecord } from '@/lib/textbooks';
 import { buildAvailableSubjects, languageOptions } from '@/lib/i18n';
+import { formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 
 interface GroundedSource {
   title: string;
@@ -18,6 +19,7 @@ interface GroundedSource {
 }
 
 interface Msg {
+  id?: string;
   from: 'ai' | 'me';
   text: string;
   style?: string;
@@ -26,6 +28,11 @@ interface Msg {
   researched?: boolean;
   error?: boolean;
   welcome?: boolean;
+  retryPayload?: {
+    prompt: string;
+    style?: string;
+    fromInteractive?: boolean;
+  };
 }
 
 const iconFor: Record<string, typeof Lightbulb> = {
@@ -66,6 +73,8 @@ export default function Tutor() {
     },
   ]);
   const [thinking, setThinking] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const busyRef = useRef(false);
   const [books, setBooks] = useState<TextbookRecord[]>([]);
   const [attachedBook, setAttachedBook] = useState<TextbookRecord | null>(null);
   const [bookPickerOpen, setBookPickerOpen] = useState(false);
@@ -108,74 +117,35 @@ export default function Tutor() {
       .filter(m => !m.error && !m.welcome && typeof m.text === 'string' && m.text.trim().length > 0)
       .map(m => ({ from: m.from, text: m.text }));
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 90000);
-    let res: Response;
-    try {
-      res = await fetch('/api/tutor/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: userMessage,
-          history: historyTurns,
-          subject: resolvedSubject,
-          topic: topic.trim() || undefined,
-          mode,
-          style,
-          responseLanguage: responseLang === 'default' ? undefined : responseLang,
-          profile: profile
-            ? {
-                nickname: profile.nickname,
-                age: profile.age,
-                grade: profile.grade,
-                country: profile.country,
-                curriculum: profile.curriculum,
-                subjects: profile.subjects,
-                language: profile.language,
-                focus_mode: profile.focus_mode,
-              }
-            : null,
-          textbook: textbookPayload,
-        }),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new Error('The AI Tutor took too long to respond. Please try again.');
-      }
-      throw new Error('Unable to reach the AI Tutor server. Please check your connection and try again.');
-    } finally {
-      clearTimeout(timeoutId);
-    }
-
-    const rawBody = await res.text();
-    let data: Record<string, unknown> | null = null;
-    if (rawBody.trim()) {
-      try {
-        const parsed = JSON.parse(rawBody);
-        if (parsed && typeof parsed === 'object') {
-          data = parsed as Record<string, unknown>;
-        }
-      } catch {
-        data = null;
-      }
-    }
-
-    if (!res.ok) {
-      const apiErr = data && typeof data.error === 'string' && data.error.trim()
-        ? data.error.trim()
-        : res.status === 504 || res.status === 408
-          ? 'The AI Tutor request timed out. Please try again.'
-          : `The AI Tutor request failed (HTTP ${res.status}).`;
-      throw new Error(apiErr);
-    }
-
-    if (!data) {
-      if (rawBody.trim().startsWith('<')) {
-        throw new Error('The AI Tutor API route returned HTML instead of JSON. Make sure the backend server is running.');
-      }
-      throw new Error('The AI Tutor returned an unreadable response from the server.');
-    }
+    const data = await postAiJson<{
+      text?: string;
+      error?: string;
+      topic?: string | null;
+      sources?: GroundedSource[];
+      researched?: boolean;
+      action?: AiTurn['action'];
+    }>('/api/tutor/chat', {
+      message: userMessage,
+      history: historyTurns,
+      subject: resolvedSubject,
+      topic: topic.trim() || undefined,
+      mode,
+      style,
+      responseLanguage: responseLang === 'default' ? undefined : responseLang,
+      profile: profile
+        ? {
+            nickname: profile.nickname,
+            age: profile.age,
+            grade: profile.grade,
+            country: profile.country,
+            curriculum: profile.curriculum,
+            subjects: profile.subjects,
+            language: profile.language,
+            focus_mode: profile.focus_mode,
+          }
+        : null,
+      textbook: textbookPayload,
+    });
 
     if (typeof data.text !== 'string' || !data.text.trim()) {
       const fallbackMsg = typeof data.error === 'string' && data.error.trim()
@@ -184,7 +154,7 @@ export default function Tutor() {
       throw new Error(fallbackMsg);
     }
 
-    return data as unknown as {
+    return data as {
       text: string;
       topic?: string | null;
       sources?: GroundedSource[];
@@ -193,20 +163,28 @@ export default function Tutor() {
     };
   };
 
-  const send = async (text: string) => {
+  const send = async (text: string, opts?: { fromInteractive?: boolean }) => {
     const trimmed = text.trim();
-    if (!trimmed || thinking) return;
+    if (!trimmed || busyRef.current) return;
+    busyRef.current = true;
     const historyBefore = messages;
-    setMessages(m => [...m, { from: 'me', text: trimmed }]);
-    setInput('');
+    const userMsgId = crypto.randomUUID();
+    setMessages(m => [...m, { id: userMsgId, from: 'me', text: trimmed }]);
+    setChatError(null);
     setThinking(true);
 
     try {
       const data = await requestTutorReply(trimmed, historyBefore);
       if (data.topic) setTopic(data.topic);
+      if (opts?.fromInteractive) {
+        setInteractiveReply(curr => (curr.trim() === trimmed ? '' : curr));
+      } else {
+        setInput(curr => (curr.trim() === trimmed ? '' : curr));
+      }
       setMessages(prev => [
         ...prev,
         {
+          id: crypto.randomUUID(),
           from: 'ai',
           text: data.text,
           action: data.action,
@@ -225,29 +203,35 @@ export default function Tutor() {
         subject: activeSubject,
       });
     } catch (err) {
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : 'Could not reach the AI Tutor.';
+      const message = formatAiErrorMessage(err, 'Could not reach the AI Tutor. Your message has been kept — please try again.');
+      setChatError(message);
       toast({ text: message, tone: 'error' });
       setMessages(prev => [
         ...prev,
         {
+          id: crypto.randomUUID(),
           from: 'ai',
           text: message,
           error: true,
+          retryPayload: { prompt: trimmed, fromInteractive: opts?.fromInteractive },
         },
       ]);
     } finally {
+      busyRef.current = false;
       setThinking(false);
     }
   };
 
   const explain = async (style: string) => {
-    if (thinking) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     const topicToUse = topic.trim() || extractTopic(messages.map(m => m.text).join(' ')) || (subject !== 'auto' && subject !== 'custom' ? subject : '') || 'this topic';
     if (!topic.trim()) setTopic(topicToUse);
     const prompt = `Explain "${topicToUse}" — ${style}`;
     const historyBefore = messages;
+    setChatError(null);
     setThinking(true);
-    setMessages(m => [...m, { from: 'me', text: prompt }]);
+    setMessages(m => [...m, { id: crypto.randomUUID(), from: 'me', text: prompt }]);
 
     try {
       const data = await requestTutorReply(prompt, historyBefore, style);
@@ -255,6 +239,7 @@ export default function Tutor() {
       setMessages(prev => [
         ...prev,
         {
+          id: crypto.randomUUID(),
           from: 'ai',
           text: data.text,
           style,
@@ -274,19 +259,77 @@ export default function Tutor() {
         subject: activeSubject,
       });
     } catch (err) {
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : 'Could not generate explanation.';
+      const message = formatAiErrorMessage(err, 'Could not generate explanation. Please try again.');
+      setChatError(message);
       toast({ text: message, tone: 'error' });
-      setMessages(prev => [...prev, { from: 'ai', text: message, error: true }]);
+      setMessages(prev => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          from: 'ai',
+          text: message,
+          error: true,
+          retryPayload: { prompt, style },
+        },
+      ]);
     } finally {
+      busyRef.current = false;
+      setThinking(false);
+    }
+  };
+
+  const retryFailedTurn = async (errorMsgIndex: number, retryPayload: NonNullable<Msg['retryPayload']>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const historyBefore = messages.slice(0, errorMsgIndex).filter(m => !m.error);
+    setMessages(prev => prev.filter((_, idx) => idx !== errorMsgIndex));
+    setChatError(null);
+    setThinking(true);
+
+    try {
+      const data = await requestTutorReply(retryPayload.prompt, historyBefore, retryPayload.style);
+      if (data.topic) setTopic(data.topic);
+      if (retryPayload.fromInteractive) {
+        setInteractiveReply(curr => (curr.trim() === retryPayload.prompt ? '' : curr));
+      } else if (!retryPayload.style) {
+        setInput(curr => (curr.trim() === retryPayload.prompt ? '' : curr));
+      }
+      setMessages(prev => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          from: 'ai',
+          text: data.text,
+          style: retryPayload.style,
+          action: data.action,
+          sources: data.sources ?? [],
+          researched: Boolean(data.researched),
+        },
+      ]);
+    } catch (err) {
+      const message = formatAiErrorMessage(err, 'Could not reach the AI Tutor. Please try again.');
+      setChatError(message);
+      toast({ text: message, tone: 'error' });
+      setMessages(prev => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          from: 'ai',
+          text: message,
+          error: true,
+          retryPayload,
+        },
+      ]);
+    } finally {
+      busyRef.current = false;
       setThinking(false);
     }
   };
 
   const submitInteractiveAnswer = () => {
     const reply = interactiveReply.trim();
-    if (!reply || thinking) return;
-    setInteractiveReply('');
-    send(reply);
+    if (!reply || busyRef.current) return;
+    send(reply, { fromInteractive: true });
   };
 
   const allSubjects = buildAvailableSubjects(profile?.subjects, subjectOptions);
@@ -364,6 +407,18 @@ export default function Tutor() {
                       </div>
                     )}
                     {m.from === 'ai' ? <TutorMarkdown content={m.text} /> : m.text}
+                    {m.error && m.retryPayload && (
+                      <div className="mt-2.5">
+                        <button
+                          type="button"
+                          disabled={thinking}
+                          onClick={() => retryFailedTurn(i, m.retryPayload!)}
+                          className="btn-secondary text-xs !py-1.5 !px-3"
+                        >
+                          <RefreshCw size={12} /> Retry
+                        </button>
+                      </div>
+                    )}
                     {m.from === 'ai' && m.sources && m.sources.length > 0 && (
                       <div className="mt-3 pt-2.5 border-t border-white/10 space-y-1.5">
                         <p className="text-[11px] font-bold uppercase tracking-wide text-ink-muted flex items-center gap-1.5">
@@ -433,6 +488,17 @@ export default function Tutor() {
             </div>
 
             <div className="p-4 border-t border-white/10 space-y-2">
+              {chatError && (
+                <div className="rounded-xl bg-error-500/10 border border-error-500/30 px-3 py-2 flex items-center justify-between gap-2 text-xs text-error-300">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span className="truncate">{chatError}</span>
+                  </span>
+                  <button type="button" onClick={() => setChatError(null)} aria-label="Dismiss error" className="shrink-0 hover:opacity-80">
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
               {bookPickerOpen && (
                 <div className="rounded-xl bg-ink-bg2 border border-white/10 p-3 flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-semibold text-ink-muted flex items-center gap-1.5"><BookOpen size={13} className="text-primary-300" /> Ground answers in textbook:</span>
@@ -457,7 +523,7 @@ export default function Tutor() {
                 <div className="flex items-center gap-2 text-xs">
                   <span className="chip bg-primary-500/15 text-primary-300 border border-primary-300/30">
                     <BookOpen size={12} /> Using textbook: {attachedBook.title}
-                    <button onClick={() => setAttachedBook(null)} aria-label="Detach textbook" className="ml-1 hover:text-white"><X size={12} /></button>
+                    <button onClick={() => setAttachedBook(null)} aria-label="Detach textbook" className="ml-1 hover:text-ink-text"><X size={12} /></button>
                   </span>
                 </div>
               )}

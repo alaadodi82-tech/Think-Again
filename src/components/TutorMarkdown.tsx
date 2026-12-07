@@ -141,7 +141,7 @@ export default function TutorMarkdown({ content }: { content?: string | null }) 
       const cls =
         level <= 2
           ? 'text-base font-extrabold text-primary-300 mt-3.5 mb-1.5 first:mt-0'
-          : 'text-sm font-bold text-primary-400 mt-3 mb-1 first:mt-0';
+          : 'text-sm font-bold text-primary-300 mt-3 mb-1 first:mt-0';
       blocks.push(
         <h4 key={`h-${blocks.length}`} className={cls}>
           {renderInline(title, `h-${blocks.length}`)}

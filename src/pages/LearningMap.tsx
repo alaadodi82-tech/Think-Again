@@ -1,14 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Map as MapIcon, Wand2, ListChecks, Network, Loader2, AlertTriangle, ArrowRight,
-  GraduationCap, FlaskConical, RefreshCcw, CheckCircle2, Trash2, Lock, Check, CalendarClock,
+  GraduationCap, FlaskConical, RefreshCcw, CheckCircle2, Trash2, Lock, Check, CalendarClock, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageHeader, Progress } from '@/components/ui';
 import { subjectOptions } from '@/lib/content';
 import { type GeneratedMap, type GeneratedChecklist } from '@/lib/generate';
 import { saveGeneratedMap, loadGeneratedMaps, deleteGeneratedMap, type SavedMap } from '@/lib/supabase';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { buildAvailableSubjects, languageOptions } from '@/lib/i18n';
 import { createInitialScheduleItem } from '@/lib/spaced-repetition';
 import { loadRevisionSchedule, persistRevisionSchedule } from '@/lib/study-store';
@@ -29,6 +29,7 @@ export default function LearningMap() {
   const [selected, setSelected] = useState<string | null>(null);
   const [saved, setSaved] = useState<SavedMap[]>([]);
   const [progress, setProgress] = useState<Record<string, 'learning' | 'done' | 'revision'>>({});
+  const generatingRef = useRef(false);
 
   useEffect(() => { loadGeneratedMaps().then(setSaved).catch(() => undefined); }, []);
   useEffect(() => { if (profile?.language) setLang(profile.language); }, [profile?.language]);
@@ -37,12 +38,14 @@ export default function LearningMap() {
   const resolvedSubject = subjectChoice === 'custom' ? customSubject.trim() : subjectChoice;
 
   const generate = async (overrideTopic?: string, overrideMode?: Mode) => {
+    if (generatingRef.current) return;
     const clean = (overrideTopic ?? topic).trim();
     const activeMode = overrideMode ?? mode;
     if (clean.length < 2) {
       setGenError('Type a topic first — any subject, any idea you want to understand.');
       return;
     }
+    generatingRef.current = true;
     setGenerating(true);
     setGenError(null);
     try {
@@ -81,10 +84,11 @@ export default function LearningMap() {
         subject: resolvedSubject === 'auto' ? undefined : resolvedSubject,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Generation failed. Try rewording your topic.';
+      const msg = formatAiErrorMessage(err, 'Generation failed. Try rewording your topic.');
       setGenError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      generatingRef.current = false;
       setGenerating(false);
     }
   };
@@ -151,7 +155,14 @@ export default function LearningMap() {
             </div>
           </div>
 
-          {genError && <p className="mt-3 text-sm text-error-300 flex items-center gap-2"><AlertTriangle size={15} /> {genError}</p>}
+          {genError && (
+            <div className="mt-3 rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm text-error-300 flex items-center gap-2"><AlertTriangle size={15} className="shrink-0" /> {genError}</p>
+              <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => generate()} disabled={generating}>
+                <RefreshCw size={12} /> Retry
+              </button>
+            </div>
+          )}
 
           <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
             <button
@@ -346,7 +357,7 @@ export default function LearningMap() {
                     style={{ borderColor: color, boxShadow: isSel ? `0 0 22px ${color}66` : 'none' }}>
                     {st === 'done' ? <CheckCircle2 size={17} style={{ color: '#4CC98D' }} /> : n.kind === 'prereq' ? <Lock size={15} style={{ color }} /> : <Network size={16} style={{ color }} />}
                   </span>
-                  <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap ${isSel ? 'bg-primary-500 text-white' : 'bg-black/60 text-ink-body'}`}>
+                  <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap ${isSel ? 'bg-primary-500 text-white' : 'bg-ink-card/90 border hairline text-ink-text shadow-card'}`}>
                     {n.label}
                   </span>
                 </button>
@@ -356,7 +367,7 @@ export default function LearningMap() {
 
           <div className="absolute bottom-3 left-3 flex flex-wrap gap-2">
             {[['#B69AEF', 'Core idea'], ['#9F7BE0', 'Main concept'], ['#4CC98D', 'Subtopic'], ['#F5B04C', 'Prerequisite']].map(([c, l]) => (
-              <span key={l} className="chip bg-black/60 border border-white/10 text-xs">
+              <span key={l} className="chip bg-ink-card/90 border hairline text-ink-text text-xs shadow-card">
                 <span className="w-2 h-2 rounded-full" style={{ background: c }} /> {l}
               </span>
             ))}

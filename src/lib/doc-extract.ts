@@ -1,4 +1,4 @@
-import { extractPdfDocument } from '@/lib/textbooks';
+import { MAX_SIZE_MB, extractPdfDocument, validatePdfSignature } from '@/lib/textbooks';
 
 export interface ExtractedStudyMaterial {
   title: string;
@@ -36,11 +36,16 @@ export function isSupportedStudyFile(file: File): boolean {
   return TEXT_EXTENSIONS.some(ext => lower.endsWith(ext));
 }
 
-export async function extractStudyDocument(file: File): Promise<ExtractedStudyMaterial> {
+export async function extractStudyDocument(
+  file: File,
+  onProgress?: (pct: number, detail: string) => void,
+): Promise<ExtractedStudyMaterial> {
   if (!file) throw new Error('No file selected.');
   if (file.size === 0) throw new Error(`"${file.name}" is empty (0 bytes).`);
-  if (file.size > 50 * 1024 * 1024) {
-    throw new Error(`"${file.name}" exceeds the 50 MB file limit.`);
+  if (file.size > MAX_SIZE_MB * 1024 * 1024) {
+    throw new Error(
+      `"${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB — the maximum file limit is ${MAX_SIZE_MB} MB.`,
+    );
   }
   if (!isSupportedStudyFile(file)) {
     throw new Error(
@@ -52,9 +57,19 @@ export async function extractStudyDocument(file: File): Promise<ExtractedStudyMa
   const cleanTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Uploaded Document';
 
   if (file.type === 'application/pdf' || lower.endsWith('.pdf')) {
-    const doc = await extractPdfDocument(file, 100);
-    const joined = doc.pages
-      .map((pageText, i) => (pageText.trim() ? `[Page ${i + 1}]\n${pageText.trim()}` : ''))
+    if (!(await validatePdfSignature(file))) {
+      throw new Error(`"${file.name}" does not appear to be a valid PDF file.`);
+    }
+    onProgress?.(5, `Opening "${file.name}"…`);
+    const doc = await extractPdfDocument(file, {
+      maxPages: 120,
+      sampleSpread: true,
+      onProgress: (done, total) => {
+        onProgress?.(Math.max(8, Math.round((done / Math.max(1, total)) * 95)), `Reading page ${done} of ${total}…`);
+      },
+    });
+    const joined = doc.pageEntries
+      .map(entry => (entry.text.trim() ? `[Page ${entry.pageNumber}]\n${entry.text.trim()}` : ''))
       .filter(Boolean)
       .join('\n\n');
 
@@ -63,12 +78,13 @@ export async function extractStudyDocument(file: File): Promise<ExtractedStudyMa
         `No selectable text was found in "${file.name}". If it is a scanned PDF, paste the relevant text directly into the notes box.`,
       );
     }
+    onProgress?.(100, 'Document ready');
     const text = trimMaterialForPrompt(joined);
     return {
       title: cleanTitle,
       text,
       charCount: joined.length,
-      pageCount: doc.pages.length,
+      pageCount: doc.totalDocPages,
       sourceName: file.name,
     };
   }

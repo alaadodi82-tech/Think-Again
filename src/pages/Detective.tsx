@@ -1,13 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Search, ShieldCheck, Scale, FileSearch, Award, ArrowRight,
-  CheckCircle2, XCircle, Target, Lightbulb, Loader2, AlertTriangle,
+  CheckCircle2, XCircle, Target, Lightbulb, Loader2, AlertTriangle, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageHeader, Progress } from '@/components/ui';
 import { Donut } from '@/components/charts';
 import { scoreInvestigation, subjectOptions, type DetectiveCase } from '@/lib/content';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { buildAvailableSubjects, languageOptions } from '@/lib/i18n';
 
 interface DetectiveCaseExtended extends DetectiveCase {
@@ -40,6 +40,7 @@ export default function Detective() {
   const [report, setReport] = useState<ReturnType<typeof scoreInvestigation> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadingRef = useRef(false);
 
   useEffect(() => {
     if (profile?.language) setLang(profile.language);
@@ -49,6 +50,7 @@ export default function Detective() {
   const resolvedSubject = subjectChoice === 'custom' ? customSubject.trim() : subjectChoice;
 
   const start = async () => {
+    if (loadingRef.current) return;
     const cleanTopic = topic.trim();
     if (!cleanTopic) {
       setError('Enter any topic to investigate first.');
@@ -59,6 +61,7 @@ export default function Detective() {
       return;
     }
 
+    loadingRef.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -88,10 +91,11 @@ export default function Detective() {
       setSelected([]);
       setPhase('investigate');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not build detective case.';
+      const msg = formatAiErrorMessage(err, 'Could not build detective case.');
       setError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      loadingRef.current = false;
       setLoading(false);
     }
   };
@@ -187,7 +191,14 @@ export default function Detective() {
               </div>
             </div>
 
-            {error && <p className="mt-4 text-sm text-error-300 flex items-center gap-2"><AlertTriangle size={15} /> {error}</p>}
+            {error && (
+              <div className="mt-4 rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm text-error-300 flex items-center gap-2"><AlertTriangle size={15} className="shrink-0" /> {error}</p>
+                <button type="button" className="btn-secondary text-xs !py-1.5" onClick={start} disabled={loading}>
+                  <RefreshCw size={12} /> Retry
+                </button>
+              </div>
+            )}
 
             <button className="btn-primary mt-8 px-8 py-3" onClick={start} disabled={loading}>
               {loading ? <><Loader2 size={17} className="animate-spin" /> Preparing case file…</> : <>Start Investigation <ArrowRight size={18} /></>}
@@ -253,7 +264,7 @@ export default function Detective() {
           <div className="space-y-6">
             <div className="card p-6">
               <h3 className="font-bold flex items-center gap-2"><Scale size={17} className="text-primary-300" /> Evidence board</h3>
-              <p className="mt-2 text-sm text-ink-muted">Statements accused: <span className="font-bold text-white">{selected.length}</span></p>
+              <p className="mt-2 text-sm text-ink-muted">Statements accused: <span className="font-bold text-ink-text">{selected.length}</span></p>
               <p className="text-xs text-ink-muted mt-1">Tip: the passage contains {activeCase.mistakes.length} planted mistakes.</p>
               <button className="btn-primary w-full mt-5" onClick={submit}>Submit Investigation <ShieldCheck size={16} /></button>
               <button className="btn-ghost w-full mt-2 text-xs" onClick={() => { setPhase('setup'); setSelected([]); }}>Abandon case</button>
@@ -275,7 +286,7 @@ export default function Detective() {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="card p-6 text-center">
               <Donut value={report.accuracy} label="Investigation accuracy" />
-              <p className="mt-3 text-sm text-ink-muted">Score: <span className="font-bold text-white">{report.score} pts</span></p>
+              <p className="mt-3 text-sm text-ink-muted">Score: <span className="font-bold text-ink-text">{report.score} pts</span></p>
               <p className="text-xs text-ink-muted mt-1">{report.found.length} of {activeCase.mistakes.length} mistakes caught</p>
             </div>
 

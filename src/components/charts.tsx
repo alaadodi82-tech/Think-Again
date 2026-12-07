@@ -24,7 +24,7 @@ export function Donut({ value, label, sub }: { value: number; label: string; sub
   return (
     <div className="relative w-40 h-40 mx-auto">
       <svg viewBox="0 0 140 140" className="w-full h-full -rotate-90">
-        <circle cx="70" cy="70" r={r} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="12" />
+        <circle cx="70" cy="70" r={r} fill="none" stroke="var(--ta-track)" strokeWidth="12" />
         <circle
           cx="70" cy="70" r={r} fill="none" stroke="#9F7BE0" strokeWidth="12" strokeLinecap="round"
           strokeDasharray={c} strokeDashoffset={c - (value / 100) * c}
@@ -33,7 +33,7 @@ export function Donut({ value, label, sub }: { value: number; label: string; sub
       </svg>
       <div className="absolute inset-0 grid place-items-center text-center">
         <div>
-          <p className="text-3xl font-extrabold text-white">{Math.round(value)}%</p>
+          <p className="text-3xl font-extrabold text-ink-text">{Math.round(value)}%</p>
           <p className="text-xs text-ink-muted">{label}</p>
           {sub && <p className="text-[11px] text-ink-muted mt-0.5">{sub}</p>}
         </div>

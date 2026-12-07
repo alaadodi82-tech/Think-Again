@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Mic, MicOff, Sparkles, Loader2, CheckCircle2, AlertTriangle, HelpCircle,
-  RotateCcw, TrendingUp, CalendarClock, Send, BookOpen,
+  RotateCcw, TrendingUp, CalendarClock, Send, BookOpen, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { Progress } from '@/components/ui';
 import TutorMarkdown from '@/components/TutorMarkdown';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { isRtlLanguage } from '@/lib/i18n';
 import { createInitialScheduleItem } from '@/lib/spaced-repetition';
 import {
@@ -89,15 +89,21 @@ export function TeachBackTool({
 
   const [evalBusy, setEvalBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastFailedAction, setLastFailedAction] = useState<'intro' | 'evaluate' | null>(null);
   const [artifact, setArtifact] = useState<SavedTeachBackArtifact | null>(initialArtifact ?? null);
 
   const [followUpAnswer, setFollowUpAnswer] = useState('');
   const [followUpBusy, setFollowUpBusy] = useState(false);
+  const [followUpError, setFollowUpError] = useState<string | null>(null);
   const [followUpResult, setFollowUpResult] = useState<{
     correct: boolean;
     feedback: string;
     deeperInsight: string;
   } | null>(null);
+
+  const introBusyRef = useRef(false);
+  const evalBusyRef = useRef(false);
+  const followUpBusyRef = useRef(false);
 
   useEffect(() => {
     if (initialArtifact) {
@@ -130,13 +136,17 @@ export function TeachBackTool({
   };
 
   const prepareIntro = async () => {
+    if (introBusyRef.current) return;
     const clean = topic.trim();
     if (!clean && !sourceText.trim()) {
       setError('Enter a topic or select study material first.');
+      setLastFailedAction(null);
       return;
     }
+    introBusyRef.current = true;
     setIntroBusy(true);
     setError(null);
+    setLastFailedAction(null);
     try {
       const data = await postAiJson<{
         detectedSubject: string;
@@ -154,10 +164,12 @@ export function TeachBackTool({
       });
       setIntro(data);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not prepare Teach-Back prompt.';
+      const msg = formatAiErrorMessage(err, 'Could not prepare Teach-Back prompt.');
       setError(msg);
+      setLastFailedAction('intro');
       toast({ text: msg, tone: 'error' });
     } finally {
+      introBusyRef.current = false;
       setIntroBusy(false);
     }
   };
@@ -196,13 +208,16 @@ export function TeachBackTool({
   };
 
   const evaluate = async () => {
+    if (evalBusyRef.current) return;
     const cleanTopic = topic.trim() || sourceTitle.trim();
     if (!cleanTopic) {
       setError('Enter a topic first so the AI knows what concept you are teaching.');
+      setLastFailedAction(null);
       return;
     }
     if (explanation.trim().length < 20) {
       setError('Explain the concept in at least 2-3 sentences so the AI can evaluate your understanding.');
+      setLastFailedAction(null);
       return;
     }
     if (listening) {
@@ -210,10 +225,10 @@ export function TeachBackTool({
       setListening(false);
     }
 
+    evalBusyRef.current = true;
     setEvalBusy(true);
     setError(null);
-    setFollowUpResult(null);
-    setFollowUpAnswer('');
+    setLastFailedAction(null);
 
     try {
       const prevAttempts = artifact && artifact.topic.toLowerCase() === cleanTopic.toLowerCase()
@@ -272,6 +287,9 @@ export function TeachBackTool({
 
       await saveStudyArtifact(nextArtifact, { grade: profile?.grade, curriculum: profile?.curriculum });
       setArtifact(nextArtifact);
+      setFollowUpResult(null);
+      setFollowUpAnswer('');
+      setFollowUpError(null);
       onSaved?.(nextArtifact);
       logActivity({
         kind: 'teachback',
@@ -281,18 +299,22 @@ export function TeachBackTool({
       });
       toast({ text: `Evaluation complete — Accuracy ${attempt.scores.accuracy}%`, tone: 'success' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not evaluate explanation.';
+      const msg = formatAiErrorMessage(err, 'Could not evaluate explanation. Your explanation has been preserved.');
       setError(msg);
+      setLastFailedAction('evaluate');
       toast({ text: msg, tone: 'error' });
     } finally {
+      evalBusyRef.current = false;
       setEvalBusy(false);
     }
   };
 
   const submitFollowUp = async () => {
-    if (!artifact || artifact.attempts.length === 0 || !followUpAnswer.trim()) return;
+    if (followUpBusyRef.current || !artifact || artifact.attempts.length === 0 || !followUpAnswer.trim()) return;
     const latest = artifact.attempts[artifact.attempts.length - 1];
+    followUpBusyRef.current = true;
     setFollowUpBusy(true);
+    setFollowUpError(null);
     try {
       const res = await postAiJson<{ correct: boolean; feedback: string; deeperInsight: string }>(
         '/api/tools/teachback/followup',
@@ -307,8 +329,11 @@ export function TeachBackTool({
       );
       setFollowUpResult(res);
     } catch (err) {
-      toast({ text: err instanceof Error ? err.message : 'Could not evaluate follow-up.', tone: 'error' });
+      const msg = formatAiErrorMessage(err, 'Could not evaluate follow-up. Your answer has been kept — please try again.');
+      setFollowUpError(msg);
+      toast({ text: msg, tone: 'error' });
     } finally {
+      followUpBusyRef.current = false;
       setFollowUpBusy(false);
     }
   };
@@ -444,7 +469,21 @@ export function TeachBackTool({
             </button>
           )}
         </div>
-        {error && <p className="text-xs text-error-300">{error}</p>}
+        {error && (
+          <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-error-300 flex items-center gap-2"><AlertTriangle size={14} className="shrink-0" /> {error}</p>
+            {lastFailedAction && (
+              <button
+                type="button"
+                className="btn-secondary text-xs !py-1.5"
+                onClick={lastFailedAction === 'intro' ? prepareIntro : evaluate}
+                disabled={introBusy || evalBusy}
+              >
+                <RefreshCw size={12} /> Retry
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Latest Evaluation + Progress Comparison */}
@@ -591,6 +630,15 @@ export function TeachBackTool({
                     {followUpBusy ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />} Check Answer
                   </button>
                 </div>
+
+                {followUpError && (
+                  <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-error-300 flex items-center gap-2"><AlertTriangle size={14} className="shrink-0" /> {followUpError}</p>
+                    <button type="button" className="btn-secondary text-xs !py-1.5" onClick={submitFollowUp} disabled={followUpBusy}>
+                      <RefreshCw size={12} /> Retry
+                    </button>
+                  </div>
+                )}
 
                 {followUpResult && (
                   <div className={`surface-sub p-3 text-xs space-y-1 ${followUpResult.correct ? 'border-success-500/40' : 'border-warning-500/40'}`}>

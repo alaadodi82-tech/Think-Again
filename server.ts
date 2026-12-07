@@ -4,14 +4,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runTutorChat, type TutorProfileContext, type TutorRequestPayload } from './server/tutor.ts';
 import {
-  evaluateLabAnswerAi,
   generateDetectiveCaseAi,
   generateLearningMapAi,
   generatePracticeQuiz,
-  generateVirtualLabAi,
   gradePracticeAnswers,
   runLearningToolAi,
 } from './server/ai.ts';
+import {
+  evaluateObjectAnswerAi,
+  generateLabEnvironmentAi,
+  generateObjectQuestionAi,
+} from './server/lab.ts';
 import {
   adaptLearningPathAi,
   evaluateTeachBackAi,
@@ -23,6 +26,7 @@ import {
   generateSmartSummaryAi,
   generateTeachBackIntroAi,
 } from './server/tools.ts';
+import { registerAuthAndUserRoutes } from './server/auth.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 for (const envFile of ['.env.local', '.env']) {
@@ -134,8 +138,8 @@ function parseTutorPayload(body: unknown): TutorRequestPayload {
   };
 }
 
-function mapGeminiError(err: unknown): { status: number; message: string; code?: string } {
-  const e = err as { statusCode?: number; status?: number; message?: string; code?: string };
+function mapGeminiError(err: unknown): { status: number; message: string; code?: string; retryAfterSeconds?: number } {
+  const e = err as { statusCode?: number; status?: number; message?: string; code?: string; retryAfterSeconds?: number };
   // Never emit 403/502/503/504 from /api/* because reverse proxies (Nginx warmup/forbidden interceptors)
   // replace those status codes with HTML error pages instead of forwarding our JSON body.
   if (e?.code === 'MISSING_API_KEY') {
@@ -154,6 +158,7 @@ function mapGeminiError(err: unknown): { status: number; message: string; code?:
   if (e?.statusCode === 503 || e?.statusCode === 502) {
     return {
       status: 500,
+      code: 'SERVICE_BUSY',
       message: e.message || 'The AI service is currently unavailable. Please try again shortly.',
     };
   }
@@ -177,16 +182,28 @@ function mapGeminiError(err: unknown): { status: number; message: string; code?:
       message: msg || 'The AI request parameters were invalid.',
     };
   }
-  if (/RESOURCE_EXHAUSTED|quota|429/i.test(msg) || e?.status === 429) {
+  if (/RESOURCE_EXHAUSTED|quota|429/i.test(msg) || e?.status === 429 || e?.statusCode === 429) {
+    const retryMatch = msg.match(/(\d+)\s*seconds?|retry(?:\s+in|\s*Delay["']?\s*[:=]\s*["']?)(\d+(?:\.\d+)?)s/i);
+    const parsedSeconds = e?.retryAfterSeconds
+      ?? (retryMatch ? Math.max(1, Math.ceil(Number(retryMatch[1] || retryMatch[2]))) : undefined);
+    const waitHint = !parsedSeconds
+      ? 'a moment and try again'
+      : parsedSeconds <= 90
+        ? `about ${parsedSeconds} seconds and try again`
+        : parsedSeconds <= 3600
+          ? `about ${Math.ceil(parsedSeconds / 60)} minutes and try again`
+          : 'a little while before trying again (free-tier daily quota reached)';
     return {
       status: 429,
       code: 'RESOURCE_EXHAUSTED',
-      message: 'The Gemini API quota or rate limit was exceeded. Please wait a moment and try again, or select a billing-enabled API key in Settings > Secrets.',
+      retryAfterSeconds: parsedSeconds,
+      message: `The Gemini AI free-tier quota is temporarily unavailable. Please wait ${waitHint}.`,
     };
   }
-  if (e?.status === 503 || /UNAVAILABLE|overloaded/i.test(msg)) {
+  if (e?.status === 503 || /UNAVAILABLE|overloaded|high demand/i.test(msg)) {
     return {
       status: 500,
+      code: 'SERVICE_BUSY',
       message: 'The Gemini service is temporarily busy. Please try again in a moment.',
     };
   }
@@ -198,6 +215,19 @@ function mapGeminiError(err: unknown): { status: number; message: string; code?:
     };
   }
   return { status: 500, message: msg };
+}
+
+function sendAiRouteError(res: Response, scope: string, err: unknown): void {
+  const mapped = mapGeminiError(err);
+  logRouteError(scope, err, mapped.status);
+  if (mapped.status === 429 && mapped.retryAfterSeconds) {
+    res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+  }
+  res.status(mapped.status).json({
+    error: mapped.message,
+    ...(mapped.code ? { code: mapped.code } : {}),
+    ...(mapped.retryAfterSeconds ? { retryAfterSeconds: mapped.retryAfterSeconds } : {}),
+  });
 }
 
 function logRouteError(scope: string, err: unknown, status: number): void {
@@ -222,17 +252,18 @@ function requireTopic(raw: Record<string, unknown>, label = 'topic'): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
-    } else {
-      res.setHeader('Access-Control-Allow-Origin', '*');
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -240,14 +271,17 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '512kb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.API_KEY?.trim()),
+      googleOAuthConfigured: Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()),
     });
   });
+
+  registerAuthAndUserRoutes(app);
 
   app.post('/api/tutor/chat', async (req: Request, res: Response) => {
     let payload: TutorRequestPayload;
@@ -262,9 +296,7 @@ async function startServer() {
       const result = await runTutorChat(payload);
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Tutor', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Tutor', err);
     }
   });
 
@@ -300,9 +332,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Quiz', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Quiz', err);
     }
   });
 
@@ -334,9 +364,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Quiz Grade', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Quiz Grade', err);
     }
   });
 
@@ -367,9 +395,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Detective', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Detective', err);
     }
   });
 
@@ -398,9 +424,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Learning Map', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Learning Map', err);
     }
   });
 
@@ -436,9 +460,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Tools', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Tools', err);
     }
   });
 
@@ -448,26 +470,71 @@ async function startServer() {
       return;
     }
     const raw = req.body as Record<string, unknown>;
-    let topic = '';
-    try {
-      topic = requireTopic(raw, 'topic');
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid topic.' });
+    const promptVal = typeof raw.prompt === 'string' && raw.prompt.trim()
+      ? raw.prompt.trim().slice(0, 400)
+      : typeof raw.topic === 'string'
+        ? raw.topic.trim().slice(0, 400)
+        : '';
+    if (!promptVal) {
+      res.status(400).json({ error: 'Describe what you would like to explore in the Virtual Laboratory.' });
       return;
     }
 
     try {
-      const result = await generateVirtualLabAi({
-        topic,
+      const result = await generateLabEnvironmentAi({
+        prompt: promptVal,
         subject: typeof raw.subject === 'string' ? raw.subject.slice(0, 80) : undefined,
         language: typeof raw.language === 'string' ? raw.language.slice(0, 40) : undefined,
         profile: sanitizeProfile(raw.profile),
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Lab', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Lab', err);
+    }
+  });
+
+  app.post('/api/ai/lab/object-question', async (req: Request, res: Response) => {
+    if (!req.body || typeof req.body !== 'object') {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
+    const raw = req.body as Record<string, unknown>;
+    const objectId = typeof raw.objectId === 'string' ? raw.objectId.trim().slice(0, 80) : '';
+    const objectName = typeof raw.objectName === 'string' ? raw.objectName.trim().slice(0, 120) : '';
+    if (!objectId || !objectName) {
+      res.status(400).json({ error: 'Object identifier and name are required.' });
+      return;
+    }
+
+    const rawVars = raw.variables && typeof raw.variables === 'object' ? (raw.variables as Record<string, unknown>) : {};
+    const variables: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawVars)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        variables[k.slice(0, 40)] = v;
+      }
+    }
+
+    try {
+      const result = await generateObjectQuestionAi({
+        topic: typeof raw.topic === 'string' ? raw.topic.slice(0, 200) : '',
+        subject: typeof raw.subject === 'string' ? raw.subject.slice(0, 80) : 'General Studies',
+        environmentTitle: typeof raw.environmentTitle === 'string' ? raw.environmentTitle.slice(0, 200) : '',
+        objectId,
+        objectName,
+        objectCategory: typeof raw.objectCategory === 'string' ? raw.objectCategory.slice(0, 80) : 'Component',
+        objectRole: typeof raw.objectRole === 'string' ? raw.objectRole.slice(0, 600) : '',
+        isOpen: typeof raw.isOpen === 'boolean' ? raw.isOpen : undefined,
+        rotation: typeof raw.rotation === 'number' && Number.isFinite(raw.rotation) ? raw.rotation : undefined,
+        variables,
+        previousQuestions: Array.isArray(raw.previousQuestions)
+          ? raw.previousQuestions.filter((q): q is string => typeof q === 'string').slice(-8)
+          : [],
+        language: typeof raw.language === 'string' ? raw.language.slice(0, 40) : undefined,
+        profile: sanitizeProfile(raw.profile),
+      });
+      res.json(result);
+    } catch (err) {
+      sendAiRouteError(res, 'AI Lab Object Question', err);
     }
   });
 
@@ -477,9 +544,14 @@ async function startServer() {
       return;
     }
     const raw = req.body as Record<string, unknown>;
+    const qType = raw.questionType === 'mc' || raw.questionType === 'numeric' ? raw.questionType : 'short';
     try {
-      const result = await evaluateLabAnswerAi({
+      const result = await evaluateObjectAnswerAi({
+        topic: typeof raw.topic === 'string' ? raw.topic.slice(0, 200) : '',
+        subject: typeof raw.subject === 'string' ? raw.subject.slice(0, 80) : 'General Studies',
+        objectName: typeof raw.objectName === 'string' ? raw.objectName.slice(0, 120) : 'Selected Object',
         question: typeof raw.question === 'string' ? raw.question.slice(0, 800) : '',
+        questionType: qType,
         expectedAnswer: typeof raw.expectedAnswer === 'string' ? raw.expectedAnswer.slice(0, 800) : '',
         userAnswer: typeof raw.userAnswer === 'string' ? raw.userAnswer.slice(0, 1500) : '',
         whyCorrect: typeof raw.whyCorrect === 'string' ? raw.whyCorrect.slice(0, 800) : '',
@@ -489,9 +561,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('AI Lab Evaluate', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'AI Lab Evaluate', err);
     }
   });
 
@@ -520,9 +590,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool Summary', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool Summary', err);
     }
   });
 
@@ -557,9 +625,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool Flashcards', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool Flashcards', err);
     }
   });
 
@@ -591,9 +657,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool Infographic', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool Infographic', err);
     }
   });
 
@@ -622,9 +686,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool TeachBack Intro', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool TeachBack Intro', err);
     }
   });
 
@@ -669,9 +731,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool TeachBack Evaluate', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool TeachBack Evaluate', err);
     }
   });
 
@@ -699,9 +759,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool TeachBack FollowUp', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool TeachBack FollowUp', err);
     }
   });
 
@@ -729,9 +787,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool Revision Session', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool Revision Session', err);
     }
   });
 
@@ -759,9 +815,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool Learning Path', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool Learning Path', err);
     }
   });
 
@@ -792,9 +846,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const mapped = mapGeminiError(err);
-      logRouteError('Tool Learning Path Adapt', err, mapped.status);
-      res.status(mapped.status).json({ error: mapped.message });
+      sendAiRouteError(res, 'Tool Learning Path Adapt', err);
     }
   });
 
@@ -817,7 +869,7 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

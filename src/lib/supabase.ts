@@ -43,97 +43,175 @@ export interface ActivityRecord {
   created_at: string;
 }
 
+export interface MapProgressItem {
+  id: string;
+  status: 'locked' | 'learning' | 'mastered' | 'revision';
+  mastery: number;
+}
+
+export interface AuthCapabilities {
+  backend: 'supabase' | 'server';
+  googleConfigured: boolean;
+  resetEmailConfigured: boolean;
+}
+
+export function buildDefaultProfile(userId = 'guest-student'): StudentProfile {
+  const now = new Date().toISOString();
+  return {
+    id: 'default-profile',
+    user_id: userId,
+    full_name: 'Student',
+    nickname: 'Student',
+    age: 14,
+    grade: 'Grade 9',
+    country: 'Saudi Arabia',
+    curriculum: 'British Curriculum / IGCSE',
+    subjects: ['Physics', 'Biology', 'Chemistry', 'Mathematics'],
+    language: 'en',
+    focus_mode: false,
+    theme: 'dark',
+    email_notifications: true,
+    product_updates: false,
+    avatar_color: 'violet',
+    created_at: now,
+    updated_at: now,
+  };
+}
+
 export function requireDb(): SupabaseClient {
-  if (!supabase) throw new Error('Backend is not configured in this environment');
+  if (!supabase) throw new Error('Supabase backend is not configured in this environment');
   return supabase;
 }
 
-/* --------------------- local fallback store (no Supabase) --------------------- */
+/* --------------------- Express backend client helpers --------------------- */
 
-const memStore = new Map<string, string>();
-function lsGet(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key) ?? memStore.get(key) ?? null;
-  } catch {
-    return memStore.get(key) ?? null;
-  }
-}
-function lsSet(key: string, val: string): void {
-  memStore.set(key, val);
-  try {
-    window.localStorage.setItem(key, val);
-  } catch {
-    /* ignore quota errors */
-  }
-}
-function lsJson<T>(key: string, fallback: T): T {
-  const raw = lsGet(key);
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-interface MockAccount {
+interface BackendUser {
   id: string;
   email: string;
-  password: string;
   fullName?: string;
+  provider?: 'email' | 'google' | 'both';
+  emailVerified?: boolean;
+  hasPassword?: boolean;
+  createdAt?: string;
 }
 
-const MOCK_USERS_KEY = 'thinkagain_mock_users';
-const MOCK_SESSION_KEY = 'thinkagain_mock_session';
-const MOCK_PROFILES_KEY = 'thinkagain_mock_profiles';
-const MOCK_CHUNKS_MAP = new Map<string, DocChunk[]>();
-const authListeners = new Set<(user: User | null) => void>();
-
-function toMockUser(acc: { id: string; email: string; fullName?: string }): User {
+function toAppUser(u: BackendUser): User {
   return {
-    id: acc.id,
+    id: u.id,
     aud: 'authenticated',
     role: 'authenticated',
-    email: acc.email,
-    email_confirmed_at: new Date().toISOString(),
-    app_metadata: { provider: 'email' },
-    user_metadata: acc.fullName ? { full_name: acc.fullName } : {},
-    created_at: new Date().toISOString(),
+    email: u.email,
+    email_confirmed_at: u.emailVerified !== false ? new Date().toISOString() : undefined,
+    app_metadata: { provider: u.provider ?? 'email' },
+    user_metadata: {
+      full_name: u.fullName ?? u.email.split('@')[0],
+      has_password: u.hasPassword ?? true,
+    },
+    created_at: u.createdAt ?? new Date().toISOString(),
   } as User;
 }
 
-function getMockSession(): User | null {
-  const saved = lsJson<{ id: string; email: string; fullName?: string } | null>(MOCK_SESSION_KEY, null);
-  return saved ? toMockUser(saved) : null;
-}
+const GUEST_USER = toAppUser({
+  id: 'guest-student',
+  email: 'student@thinkagain.local',
+  fullName: 'Student',
+  provider: 'email',
+  hasPassword: false,
+});
 
-function setMockSession(acc: { id: string; email: string; fullName?: string } | null): User | null {
-  lsSet(MOCK_SESSION_KEY, JSON.stringify(acc));
-  const user = acc ? toMockUser(acc) : null;
+const authListeners = new Set<(user: User | null) => void>();
+let cachedSessionUser: User | null | undefined;
+let lastCapabilities: AuthCapabilities = {
+  backend: supabase ? 'supabase' : 'server',
+  googleConfigured: Boolean(supabase),
+  resetEmailConfigured: Boolean(supabase),
+};
+
+function notifyAuthListeners(user: User | null): void {
+  cachedSessionUser = user;
   authListeners.forEach(cb => cb(user));
-  return user;
 }
 
-function mockUid(): string {
-  return getMockSession()?.id ?? 'local-user';
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  headers.set('X-Requested-With', 'ThinkAgain');
+  if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, {
+    credentials: 'include',
+    ...init,
+    headers,
+  });
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      throw new Error(res.ok ? 'Invalid response from server.' : `Request failed (${res.status}).`);
+    }
+  }
+  if (!res.ok) {
+    const msg = typeof parsed.error === 'string' && parsed.error.trim()
+      ? parsed.error
+      : `Request failed (${res.status}).`;
+    throw new Error(msg);
+  }
+  return parsed as T;
 }
 
 /* ------------------------------ auth ------------------------------ */
 
+export async function getAuthCapabilities(): Promise<AuthCapabilities> {
+  if (supabase) {
+    lastCapabilities = { backend: 'supabase', googleConfigured: true, resetEmailConfigured: true };
+    return lastCapabilities;
+  }
+  try {
+    const data = await apiJson<{ user: BackendUser | null; googleConfigured?: boolean; resetEmailConfigured?: boolean }>('/api/auth/session');
+    lastCapabilities = {
+      backend: 'server',
+      googleConfigured: Boolean(data.googleConfigured),
+      resetEmailConfigured: Boolean(data.resetEmailConfigured),
+    };
+    notifyAuthListeners(data.user ? toAppUser(data.user) : GUEST_USER);
+  } catch {
+    /* keep last capabilities */
+  }
+  return lastCapabilities;
+}
+
 export async function getSessionUser(): Promise<User | null> {
-  if (!supabase) return getMockSession();
+  if (!supabase) {
+    try {
+      const data = await apiJson<{ user: BackendUser | null; googleConfigured?: boolean; resetEmailConfigured?: boolean }>('/api/auth/session');
+      lastCapabilities = {
+        backend: 'server',
+        googleConfigured: Boolean(data.googleConfigured),
+        resetEmailConfigured: Boolean(data.resetEmailConfigured),
+      };
+      const user = data.user ? toAppUser(data.user) : GUEST_USER;
+      cachedSessionUser = user;
+      return user;
+    } catch {
+      return cachedSessionUser ?? GUEST_USER;
+    }
+  }
   const { data } = await supabase.auth.getSession();
-  return data.session?.user ?? null;
+  return data.session?.user ?? GUEST_USER;
 }
 
 export function onAuthStateChange(cb: (user: User | null) => void): () => void {
   if (!supabase) {
     authListeners.add(cb);
-    cb(getMockSession());
+    getSessionUser().then(user => {
+      if (authListeners.has(cb)) cb(user ?? GUEST_USER);
+    });
     return () => { authListeners.delete(cb); };
   }
   const { data } = supabase.auth.onAuthStateChange((_event, session) => {
-    cb(session?.user ?? null);
+    cb(session?.user ?? GUEST_USER);
   });
   getSessionUser().then(cb);
   return () => data.subscription.unsubscribe();
@@ -141,14 +219,13 @@ export function onAuthStateChange(cb: (user: User | null) => void): () => void {
 
 export async function signUpEmail(email: string, password: string, fullName?: string): Promise<{ user: User; needsConfirmation: boolean }> {
   if (!supabase) {
-    const users = lsJson<Record<string, MockAccount>>(MOCK_USERS_KEY, {});
-    const key = email.toLowerCase();
-    if (users[key]) throw new Error('This email already has an account — sign in instead.');
-    const acc: MockAccount = { id: crypto.randomUUID(), email: key, password, fullName };
-    users[key] = acc;
-    lsSet(MOCK_USERS_KEY, JSON.stringify(users));
-    const user = setMockSession(acc)!;
-    return { user, needsConfirmation: false };
+    const res = await apiJson<{ user: BackendUser; needsConfirmation?: boolean }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify({ email: email.trim(), password, fullName: fullName?.trim() }),
+    });
+    const user = toAppUser(res.user);
+    notifyAuthListeners(user);
+    return { user, needsConfirmation: Boolean(res.needsConfirmation) };
   }
   const { data, error } = await requireDb().auth.signUp({
     email,
@@ -156,7 +233,7 @@ export async function signUpEmail(email: string, password: string, fullName?: st
     options: fullName ? { data: { full_name: fullName } } : undefined,
   });
   if (error) {
-    if (/already registered/i.test(error.message)) throw new Error('This email already has an account — sign in instead.');
+    if (/already registered/i.test(error.message)) throw new Error('This email already has an account — log in instead.');
     if (/invalid email/i.test(error.message)) throw new Error('That email address does not look valid. Check it and try again.');
     if (/password/i.test(error.message) && /short|weak|length/i.test(error.message)) throw new Error('Your password is too weak — use at least 6 characters, ideally with letters and numbers.');
     throw new Error(error.message);
@@ -176,18 +253,13 @@ export async function resendConfirmationEmail(email: string): Promise<void> {
 
 export async function signInEmail(email: string, password: string): Promise<User> {
   if (!supabase) {
-    const users = lsJson<Record<string, MockAccount>>(MOCK_USERS_KEY, {});
-    const key = email.toLowerCase();
-    let acc = users[key];
-    if (acc && acc.password !== password) {
-      throw new Error('Wrong email or password. Check them and try again.');
-    }
-    if (!acc) {
-      acc = { id: crypto.randomUUID(), email: key, password, fullName: key.split('@')[0] };
-      users[key] = acc;
-      lsSet(MOCK_USERS_KEY, JSON.stringify(users));
-    }
-    return setMockSession(acc)!;
+    const res = await apiJson<{ user: BackendUser }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: email.trim(), password }),
+    });
+    const user = toAppUser(res.user);
+    notifyAuthListeners(user);
+    return user;
   }
   const { data, error } = await requireDb().auth.signInWithPassword({ email, password });
   if (error) {
@@ -199,14 +271,51 @@ export async function signInEmail(email: string, password: string): Promise<User
 }
 
 export async function sendPasswordReset(email: string): Promise<void> {
-  if (!supabase) return;
-  const { error } = await requireDb().auth.resetPasswordForEmail(email);
+  if (!supabase) {
+    await apiJson<{ sent: boolean }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: email.trim() }),
+    });
+    return;
+  }
+  const { error } = await requireDb().auth.resetPasswordForEmail(email, {
+    redirectTo: window.location.origin,
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function resetPasswordWithToken(token: string, newPassword: string): Promise<User | null> {
+  if (!supabase) {
+    const res = await apiJson<{ ok: boolean; user: BackendUser }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, newPassword }),
+    });
+    const user = toAppUser(res.user);
+    notifyAuthListeners(user);
+    return user;
+  }
+  const { data, error } = await requireDb().auth.updateUser({ password: newPassword });
+  if (error) throw new Error(error.message);
+  return data.user;
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  if (!supabase) {
+    const res = await apiJson<{ ok: boolean; user: BackendUser }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    notifyAuthListeners(toAppUser(res.user));
+    return;
+  }
+  const { error } = await requireDb().auth.updateUser({ password: newPassword });
   if (error) throw new Error(error.message);
 }
 
 export async function signOut(): Promise<void> {
   if (!supabase) {
-    setMockSession(null);
+    await apiJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    notifyAuthListeners(null);
     return;
   }
   await supabase.auth.signOut();
@@ -214,18 +323,81 @@ export async function signOut(): Promise<void> {
 
 export async function signInWithGoogle(): Promise<void> {
   if (!supabase) {
-    setMockSession({
-      id: 'local-google-user',
-      email: 'student@thinkagain.local',
-      fullName: 'Layla',
+    const { url: authUrl } = await apiJson<{ url: string }>(
+      `/api/auth/google/url?origin=${encodeURIComponent(window.location.origin)}`,
+    );
+
+    const width = 540;
+    const height = 660;
+    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+
+    const popup = window.open(
+      authUrl,
+      'thinkagain_google_auth',
+      `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`,
+    );
+    if (!popup) {
+      throw new Error('Your browser blocked the Google sign-in window. Allow pop-ups for this site and try again.');
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        window.removeEventListener('message', onMessage);
+        window.clearInterval(pollTimer);
+      };
+
+      const pollTimer = window.setInterval(() => {
+        if (popup.closed && !settled) {
+          settled = true;
+          cleanup();
+          reject(new Error('Google sign-in was cancelled. You can try again or log in with email and password.'));
+        }
+      }, 400);
+
+      const onMessage = async (event: MessageEvent) => {
+        const origin = event.origin || '';
+        const allowedOrigin =
+          origin === window.location.origin ||
+          origin.endsWith('.run.app') ||
+          origin.includes('localhost') ||
+          origin.includes('127.0.0.1');
+        if (!allowedOrigin) return;
+
+        const data = event.data as { type?: string; exchangeCode?: string; error?: string } | null;
+        if (!data || typeof data !== 'object') return;
+
+        if (data.type === 'THINKAGAIN_GOOGLE_AUTH_ERROR') {
+          settled = true;
+          cleanup();
+          reject(new Error(data.error || 'Google sign-in failed.'));
+          return;
+        }
+
+        if (data.type === 'THINKAGAIN_GOOGLE_AUTH' && data.exchangeCode) {
+          settled = true;
+          cleanup();
+          try {
+            const res = await apiJson<{ user: BackendUser }>('/api/auth/google/claim', {
+              method: 'POST',
+              body: JSON.stringify({ exchangeCode: data.exchangeCode }),
+            });
+            notifyAuthListeners(toAppUser(res.user));
+            resolve();
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error('Could not complete Google sign-in.'));
+          }
+        }
+      };
+
+      window.addEventListener('message', onMessage);
     });
     return;
   }
 
   const db = requireDb();
 
-  // Inside an embedded preview frame, Google refuses to render the account-chooser
-  // ("refused to connect"). Run the OAuth flow in a separate top-level tab instead.
   const inFrame = (() => { try { return window.self !== window.top; } catch { return true; } })();
 
   if (inFrame) {
@@ -251,10 +423,10 @@ export async function signInWithGoogle(): Promise<void> {
 
 function mapGoogleError(message: string): Error {
   if (/already|exists|associated/i.test(message)) {
-    return new Error('This email already has a ThinkAgain account with a password. Sign in with your email and password instead — your progress stays with the same account.');
+    return new Error('This email already has a ThinkAgain account with a password. Log in with your email and password instead — your progress stays with the same account.');
   }
   if (/provider|unsupported|disabled|400|invalid/i.test(message)) {
-    return new Error('Google sign-in is not available right now — it still needs to be switched on in the project\'s authentication settings. Please sign in with email and password for the moment.');
+    return new Error('Google sign-in needs OAuth configuration in the project authentication settings. Please configure Google OAuth or log in with email and password.');
   }
   if (/failed to fetch|network|fetch/i.test(message)) {
     return new Error('Could not reach the authentication server. Check your internet connection and try again.');
@@ -266,8 +438,8 @@ function mapGoogleError(message: string): Error {
 
 export async function loadProfile(userId: string): Promise<StudentProfile | null> {
   if (!supabase) {
-    const map = lsJson<Record<string, StudentProfile>>(MOCK_PROFILES_KEY, {});
-    return map[userId] ?? null;
+    const res = await apiJson<{ profile: StudentProfile | null }>('/api/user/profile');
+    return res.profile;
   }
   const { data, error } = await requireDb()
     .from('thinkagain_profiles')
@@ -296,17 +468,11 @@ export async function createProfile(userId: string, email: string, data: Partial
     avatar_color: 'violet',
   };
   if (!supabase) {
-    const now = new Date().toISOString();
-    const saved: StudentProfile = {
-      id: crypto.randomUUID(),
-      ...row,
-      created_at: now,
-      updated_at: now,
-    };
-    const map = lsJson<Record<string, StudentProfile>>(MOCK_PROFILES_KEY, {});
-    map[userId] = saved;
-    lsSet(MOCK_PROFILES_KEY, JSON.stringify(map));
-    return saved;
+    const res = await apiJson<{ profile: StudentProfile }>('/api/user/profile', {
+      method: 'POST',
+      body: JSON.stringify(row),
+    });
+    return res.profile;
   }
   const { data: saved, error } = await requireDb()
     .from('thinkagain_profiles')
@@ -319,17 +485,11 @@ export async function createProfile(userId: string, email: string, data: Partial
 
 export async function saveProfile(userId: string, patch: Partial<StudentProfile>): Promise<StudentProfile> {
   if (!supabase) {
-    const map = lsJson<Record<string, StudentProfile>>(MOCK_PROFILES_KEY, {});
-    const existing = map[userId];
-    if (!existing) throw new Error('Profile not found');
-    const updated: StudentProfile = {
-      ...existing,
-      ...patch,
-      updated_at: new Date().toISOString(),
-    };
-    map[userId] = updated;
-    lsSet(MOCK_PROFILES_KEY, JSON.stringify(map));
-    return updated;
+    const res = await apiJson<{ profile: StudentProfile }>('/api/user/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return res.profile;
   }
   const { data, error } = await requireDb()
     .from('thinkagain_profiles')
@@ -345,15 +505,8 @@ export async function saveProfile(userId: string, patch: Partial<StudentProfile>
 
 export async function loadActivities(): Promise<ActivityRecord[]> {
   if (!supabase) {
-    const key = `thinkagain_mock_activities_${mockUid()}`;
-    const existing = lsJson<ActivityRecord[] | null>(key, null);
-    if (existing) return existing;
-    const seeded: ActivityRecord[] = [
-      { id: crypto.randomUUID(), kind: 'lesson', title: 'Biology — Cell Respiration', subject: 'Biology', score: null, created_at: new Date().toISOString() },
-      { id: crypto.randomUUID(), kind: 'quiz', title: 'Quick check: Plant Systems', subject: 'Biology', score: 80, created_at: new Date(Date.now() - 86400000).toISOString() },
-    ];
-    lsSet(key, JSON.stringify(seeded));
-    return seeded;
+    const res = await apiJson<{ activities: ActivityRecord[] }>('/api/user/activities');
+    return res.activities ?? [];
   }
   const { data, error } = await requireDb()
     .from('thinkagain_activities')
@@ -366,18 +519,49 @@ export async function loadActivities(): Promise<ActivityRecord[]> {
 
 export async function addActivity(a: Omit<ActivityRecord, 'id' | 'created_at'>): Promise<void> {
   if (!supabase) {
-    const key = `thinkagain_mock_activities_${mockUid()}`;
-    const list = await loadActivities();
-    const rec: ActivityRecord = {
-      id: crypto.randomUUID(),
-      created_at: new Date().toISOString(),
-      ...a,
-    };
-    lsSet(key, JSON.stringify([rec, ...list].slice(0, 100)));
+    await apiJson<{ activity: ActivityRecord }>('/api/user/activities', {
+      method: 'POST',
+      body: JSON.stringify(a),
+    });
     return;
   }
   const { error } = await requireDb().from('thinkagain_activities').insert(a);
   if (error) throw new Error('Could not record your activity');
+}
+
+/* --------------------- learning map progress (per user) --------------------- */
+
+export async function loadUserMapProgress(userId: string): Promise<MapProgressItem[]> {
+  if (!supabase) {
+    const res = await apiJson<{ items: MapProgressItem[] }>('/api/user/map-progress');
+    return res.items ?? [];
+  }
+  const rows = await loadGeneratedMaps();
+  const row = rows.find(r => r.mode === 'core-map-progress');
+  if (row && Array.isArray(row.payload)) {
+    return row.payload as MapProgressItem[];
+  }
+  try {
+    const raw = window.localStorage.getItem(`thinkagain_map_progress_${userId}`);
+    return raw ? (JSON.parse(raw) as MapProgressItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveUserMapProgress(userId: string, items: MapProgressItem[]): Promise<void> {
+  if (!supabase) {
+    await apiJson<{ items: MapProgressItem[] }>('/api/user/map-progress', {
+      method: 'PUT',
+      body: JSON.stringify({ items }),
+    });
+    return;
+  }
+  try {
+    window.localStorage.setItem(`thinkagain_map_progress_${userId}`, JSON.stringify(items));
+  } catch {
+    /* ignore */
+  }
 }
 
 /* ------------------- generated artifacts (per user) ------------------- */
@@ -393,11 +577,11 @@ export interface SavedExperiment {
 
 export async function saveGeneratedMap(topic: string, mode: string, grade: string, curriculum: string, payload: unknown): Promise<SavedMap | null> {
   if (!supabase) {
-    const key = `thinkagain_mock_maps_${mockUid()}`;
-    const list = lsJson<SavedMap[]>(key, []);
-    const item: SavedMap = { id: crypto.randomUUID(), topic, mode, grade, curriculum, payload, created_at: new Date().toISOString() };
-    lsSet(key, JSON.stringify([item, ...list].slice(0, 20)));
-    return item;
+    const res = await apiJson<{ item: SavedMap }>('/api/user/maps', {
+      method: 'POST',
+      body: JSON.stringify({ topic, mode, grade, curriculum, payload }),
+    });
+    return res.item;
   }
   const { data, error } = await requireDb()
     .from('generated_maps')
@@ -410,7 +594,8 @@ export async function saveGeneratedMap(topic: string, mode: string, grade: strin
 
 export async function loadGeneratedMaps(): Promise<SavedMap[]> {
   if (!supabase) {
-    return lsJson<SavedMap[]>(`thinkagain_mock_maps_${mockUid()}`, []);
+    const res = await apiJson<{ items: SavedMap[] }>('/api/user/maps');
+    return res.items ?? [];
   }
   const { data, error } = await requireDb()
     .from('generated_maps').select('*').order('created_at', { ascending: false }).limit(20);
@@ -420,9 +605,7 @@ export async function loadGeneratedMaps(): Promise<SavedMap[]> {
 
 export async function deleteGeneratedMap(id: string): Promise<void> {
   if (!supabase) {
-    const key = `thinkagain_mock_maps_${mockUid()}`;
-    const list = lsJson<SavedMap[]>(key, []).filter(x => x.id !== id);
-    lsSet(key, JSON.stringify(list));
+    await apiJson<{ ok: boolean }>(`/api/user/maps/${encodeURIComponent(id)}`, { method: 'DELETE' });
     return;
   }
   await requireDb().from('generated_maps').delete().eq('id', id);
@@ -430,11 +613,11 @@ export async function deleteGeneratedMap(id: string): Promise<void> {
 
 export async function saveGeneratedExperiment(topic: string, subject: string, difficulty: string, grade: string, curriculum: string, payload: unknown): Promise<SavedExperiment | null> {
   if (!supabase) {
-    const key = `thinkagain_mock_experiments_${mockUid()}`;
-    const list = lsJson<SavedExperiment[]>(key, []);
-    const item: SavedExperiment = { id: crypto.randomUUID(), topic, subject, difficulty, grade, curriculum, payload, created_at: new Date().toISOString() };
-    lsSet(key, JSON.stringify([item, ...list].slice(0, 20)));
-    return item;
+    const res = await apiJson<{ item: SavedExperiment }>('/api/user/experiments', {
+      method: 'POST',
+      body: JSON.stringify({ topic, subject, difficulty, grade, curriculum, payload }),
+    });
+    return res.item;
   }
   const { data, error } = await requireDb()
     .from('generated_experiments')
@@ -447,7 +630,8 @@ export async function saveGeneratedExperiment(topic: string, subject: string, di
 
 export async function loadGeneratedExperiments(): Promise<SavedExperiment[]> {
   if (!supabase) {
-    return lsJson<SavedExperiment[]>(`thinkagain_mock_experiments_${mockUid()}`, []);
+    const res = await apiJson<{ items: SavedExperiment[] }>('/api/user/experiments');
+    return res.items ?? [];
   }
   const { data, error } = await requireDb()
     .from('generated_experiments').select('*').order('created_at', { ascending: false }).limit(20);
@@ -467,11 +651,17 @@ export interface DocChunk {
   content: string;
 }
 
-export async function saveChunks(textbookId: string, chunks: Omit<DocChunk, 'id'>[]): Promise<void> {
+export async function saveChunks(
+  textbookId: string,
+  chunks: Omit<DocChunk, 'id'>[],
+  opts?: { append?: boolean },
+): Promise<void> {
   if (!chunks.length) return;
   if (!supabase) {
-    const withIds: DocChunk[] = chunks.map(c => ({ ...c, id: crypto.randomUUID() }));
-    MOCK_CHUNKS_MAP.set(textbookId, withIds);
+    await apiJson<{ ok: boolean }>(`/api/user/textbooks/${encodeURIComponent(textbookId)}/chunks`, {
+      method: 'PUT',
+      body: JSON.stringify({ chunks, append: Boolean(opts?.append) }),
+    });
     return;
   }
   const { error } = await requireDb().from('doc_chunks').insert(chunks);
@@ -480,7 +670,8 @@ export async function saveChunks(textbookId: string, chunks: Omit<DocChunk, 'id'
 
 export async function loadChunks(textbookId: string): Promise<DocChunk[]> {
   if (!supabase) {
-    return MOCK_CHUNKS_MAP.get(textbookId) ?? [];
+    const res = await apiJson<{ items: DocChunk[] }>(`/api/user/textbooks/${encodeURIComponent(textbookId)}/chunks`);
+    return res.items ?? [];
   }
   const { data, error } = await requireDb()
     .from('doc_chunks')
@@ -493,7 +684,9 @@ export async function loadChunks(textbookId: string): Promise<DocChunk[]> {
 
 export async function deleteChunks(textbookId: string): Promise<void> {
   if (!supabase) {
-    MOCK_CHUNKS_MAP.delete(textbookId);
+    await apiJson<{ ok: boolean }>(`/api/user/textbooks/${encodeURIComponent(textbookId)}/chunks`, {
+      method: 'DELETE',
+    });
     return;
   }
   await requireDb().from('doc_chunks').delete().eq('textbook_id', textbookId);

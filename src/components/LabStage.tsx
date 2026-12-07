@@ -1,303 +1,735 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { RotateCcw, MousePointerClick, Volume2, VolumeX } from 'lucide-react';
-import type { LabScene, SceneObject } from '@/lib/lab-engine';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ZoomIn, ZoomOut, Maximize2, Pause, Play, Eye, EyeOff,
+  RotateCcw, Move, RotateCw, DoorOpen, CheckCircle2,
+} from 'lucide-react';
+import type { FlowStream, LabComponent, LabEnvironment, SvgPrimitive } from '@/lib/lab-engine';
 
-export type LabAction =
-  | { type: 'drop'; objectId: string; targetId: string }   // object placed on a slot/target
-  | { type: 'drag'; objectId: string }                     // object moved freely
-  | { type: 'rotate'; objectId: string }
-  | { type: 'join'; a: string; b: string }
-  | { type: 'swap'; objectId: string }
-  | { type: 'slider'; name: string };
-
-interface Props {
-  scene: LabScene;
-  vars: Record<string, number>;
-  heat: number;                       // 0..1 animation energy from variables
-  onAction: (a: LabAction) => void;
-  onVarChange: (name: string, value: number) => void;
-  muted: boolean;
-  onToggleMute: () => void;
+export interface ComponentRuntimeState {
+  offsetX: number; // in SVG units (0..1000)
+  offsetY: number; // in SVG units (0..620)
+  rotation: number;
+  isOpen: boolean;
 }
 
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+interface Props {
+  environment: LabEnvironment;
+  vars: Record<string, number>;
+  selectedId: string | null;
+  componentStates: Record<string, ComponentRuntimeState>;
+  solvedObjectIds: string[];
+  onSelectComponent: (componentId: string) => void;
+  onUpdateComponentState: (componentId: string, patch: Partial<ComponentRuntimeState>) => void;
+  onResetScene: () => void;
+  onVarChange: (name: string, value: number) => void;
+}
 
-export default function LabStage({ scene, vars, heat, onAction, onVarChange, muted, onToggleMute }: Props) {
-  const areaRef = useRef<HTMLDivElement>(null);
-  const [objects, setObjects] = useState<SceneObject[]>(scene.objects);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [drag, setDrag] = useState<{ id: string; dx: number; dy: number; moved: boolean } | null>(null);
-  const [hoverTarget, setHoverTarget] = useState<string | null>(null);
-  const [started, setStarted] = useState(false);
+const VIEW_W = 1000;
+const VIEW_H = 620;
+
+export default function LabStage({
+  environment,
+  vars,
+  selectedId,
+  componentStates,
+  solvedObjectIds,
+  onSelectComponent,
+  onUpdateComponentState,
+  onResetScene,
+  onVarChange,
+}: Props) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [showLabels, setShowLabels] = useState(true);
+  const [playing, setPlaying] = useState(true);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
-  useEffect(() => { setObjects(scene.objects.map(o => ({ ...o }))); setSelected(null); }, [scene]);
-
-  // ambient animation loop (particles bobbing, water flowing, molecules jiggling)
-  useEffect(() => {
-    const iv = setInterval(() => setTick(x => x + 1), 90);
-    return () => clearInterval(iv);
-  }, []);
-
-  const lastPos = useRef<Record<string, { x: number; y: number }>>({});
-
-  const onPointerDown = (e: React.PointerEvent, o: SceneObject) => {
-    e.stopPropagation();
-    setSelected(o.id);
-    const rect = areaRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const px = ((e.clientX - rect.left) / rect.width) * 100;
-    const py = ((e.clientY - rect.top) / rect.height) * 100;
-    lastPos.current[o.id] = { x: o.x, y: o.y };
-    setDrag({ id: o.id, dx: px - o.x, dy: py - o.y, moved: false });
-    if (!started) setStarted(true);
-  };
+  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const objDragRef = useRef<{
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    origOffsetX: number;
+    origOffsetY: number;
+    moved: boolean;
+  } | null>(null);
 
   useEffect(() => {
-    if (!drag) return;
-    const move = (e: PointerEvent) => {
-      const rect = areaRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const px = ((e.clientX - rect.left) / rect.width) * 100;
-      const py = ((e.clientY - rect.top) / rect.height) * 100;
-      setObjects(prev => prev.map(o => o.id === drag.id
-        ? { ...o, x: clamp(px - drag.dx, 2, 96), y: clamp(py - drag.dy, 2, 94) }
-        : o));
-      setDrag(d => (d ? { ...d, moved: true } : d));
-      // hover detection for slots
-      const target = objects.find(o =>
-        o.id !== drag.id && o.kind === 'slot' &&
-        px >= o.x - 2 && px <= o.x + o.w + 2 && py >= o.y - 2 && py <= o.y + o.h + 2);
-      setHoverTarget(target?.id ?? null);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [environment.title]);
+
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    let last = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+      setTick(t => t + dt);
+      raf = requestAnimationFrame(step);
     };
-    const up = () => {
-      if (drag.moved) {
-        const dropped = objects.find(o => o.id === hoverTarget);
-        const moved = objects.find(o => o.id === drag.id);
-        if (dropped && moved && dropped.kind === 'slot') {
-          onAction({ type: 'drop', objectId: moved.id, targetId: dropped.id });
-        } else {
-          onAction({ type: 'drag', objectId: drag.id });
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [playing]);
+
+  const toSvgDelta = useCallback(
+    (dxPx: number, dyPx: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect || rect.width === 0 || rect.height === 0) return { dx: 0, dy: 0 };
+      return {
+        dx: (dxPx / rect.width) * (VIEW_W / zoom),
+        dy: (dyPx / rect.height) * (VIEW_H / zoom),
+      };
+    },
+    [zoom],
+  );
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      if (objDragRef.current) {
+        const d = objDragRef.current;
+        const dxPx = e.clientX - d.startClientX;
+        const dyPx = e.clientY - d.startClientY;
+        if (Math.hypot(dxPx, dyPx) > 4) {
+          d.moved = true;
+        }
+        if (d.moved) {
+          const { dx, dy } = toSvgDelta(dxPx, dyPx);
+          onUpdateComponentState(d.id, {
+            offsetX: Math.max(-360, Math.min(360, d.origOffsetX + dx)),
+            offsetY: Math.max(-220, Math.min(220, d.origOffsetY + dy)),
+          });
+        }
+        return;
+      }
+      if (panDragRef.current) {
+        const p = panDragRef.current;
+        const { dx, dy } = toSvgDelta(e.clientX - p.startX, e.clientY - p.startY);
+        setPan({
+          x: Math.max(-340, Math.min(340, p.origPanX + dx)),
+          y: Math.max(-220, Math.min(220, p.origPanY + dy)),
+        });
+      }
+    };
+
+    const onUp = () => {
+      if (objDragRef.current) {
+        const d = objDragRef.current;
+        objDragRef.current = null;
+        if (!d.moved) {
+          onSelectComponent(d.id);
         }
       }
-      setDrag(null);
-      setHoverTarget(null);
+      panDragRef.current = null;
     };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
-    return () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-  }, [drag, objects, hoverTarget, onAction]);
 
-  const snapInto = (movedId: string, slotId: string) => {
-    setObjects(prev => prev.map(o => {
-      if (o.id === movedId) { const s = prev.find(p => p.id === slotId)!; return { ...o, x: s.x, y: s.y }; }
-      return o;
-    }));
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [onSelectComponent, onUpdateComponentState, toSvgDelta]);
+
+  const handleStagePointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    panDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: pan.x,
+      origPanY: pan.y,
+    };
+  };
+
+  const handleComponentPointerDown = (e: React.PointerEvent, comp: LabComponent) => {
+    e.stopPropagation();
+    const state = componentStates[comp.id] ?? {
+      offsetX: 0,
+      offsetY: 0,
+      rotation: comp.initialRotation ?? 0,
+      isOpen: comp.initialOpen ?? true,
+    };
+    if (comp.canMove) {
+      objDragRef.current = {
+        id: comp.id,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origOffsetX: state.offsetX,
+        origOffsetY: state.offsetY,
+        moved: false,
+      };
+    } else {
+      onSelectComponent(comp.id);
+    }
   };
 
   useEffect(() => {
-    if (!objects.length) return;
-    // snap dropped objects into their slots (visual confirmation)
-    const pairs: Array<[string, string]> = [];
-    for (const o of objects) {
-      const slot = objects.find(s => s.kind === 'slot' && Math.abs(s.x - o.x) < 6 && Math.abs(s.y - o.y) < 6 && s.id !== o.id && o.kind !== 'slot');
-      if (slot) pairs.push([o.id, slot.id]);
-    }
-    for (const [movedId, slotId] of pairs) snapInto(movedId, slotId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [objects.length]);
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheelNative = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) > 0) {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.9;
+        setZoom(z => Number(Math.min(2.6, Math.max(0.75, z * factor)).toFixed(2)));
+      }
+    };
+    el.addEventListener('wheel', onWheelNative, { passive: false });
+    return () => el.removeEventListener('wheel', onWheelNative);
+  }, []);
 
-  const playSfx = useCallback((kind: 'drop' | 'correct' | 'wrong' | 'click') => {
-    if (muted) return;
-    try {
-      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      const freq = { drop: 320, correct: 660, wrong: 180, click: 440 }[kind];
-      osc.frequency.value = freq;
-      osc.type = kind === 'wrong' ? 'sawtooth' : 'sine';
-      gain.gain.setValueAtTime(0.06, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.25);
-      setTimeout(() => ctx.close(), 400);
-    } catch { /* audio unsupported */ }
-  }, [muted]);
+  const viewBoxStr = useMemo(() => {
+    const vw = VIEW_W / zoom;
+    const vh = VIEW_H / zoom;
+    const vx = (VIEW_W - vw) / 2 - pan.x;
+    const vy = (VIEW_H - vh) / 2 - pan.y;
+    return `${vx.toFixed(1)} ${vy.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}`;
+  }, [zoom, pan]);
 
-  const sel = objects.find(o => o.id === selected);
+  const gradId = useMemo(
+    () => `lab-bg-${Math.abs(environment.title.split('').reduce((a, c) => a + c.charCodeAt(0), 0))}`,
+    [environment.title],
+  );
+
+  // Compute global intensity multiplier if variables like Heart Rate / Speed / Sunlight exist
+  const varScale = useMemo(() => {
+    if (!environment.variables.length) return 1;
+    const v0 = environment.variables[0];
+    const current = vars[v0.name] ?? v0.initial;
+    const ratio = (current - v0.min) / Math.max(1e-5, v0.max - v0.min);
+    return 0.45 + ratio * 1.35;
+  }, [environment.variables, vars]);
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="chip bg-primary-500/15 text-primary-300 border border-primary-300/30">
-          <MousePointerClick size={13} /> Drag objects · drop into slots · select to rotate
-        </span>
-        <div className="ml-auto flex gap-1.5">
-          <button className="btn-ghost !p-2.5" title={muted ? 'Unmute sounds' : 'Mute sounds'} onClick={onToggleMute}>
-            {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-          </button>
-          <button className="btn-ghost !p-2.5" title="Reset the scene" onClick={() => { setObjects(scene.objects.map(o => ({ ...o }))); setSelected(null); playSfx('click'); }}>
-            <RotateCcw size={15} />
-          </button>
+      {/* Stage toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+          <span>Click any highlighted part to inspect and answer a tailored question</span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums font-medium text-ink-body">{Math.round(zoom * 100)}% zoom</span>
         </div>
-      </div>
 
-      <div className="flex gap-3">
-        <div
-          ref={areaRef}
-          className="relative flex-1 h-[380px] rounded-2xl border border-white/10 bg-ink-bg2 overflow-hidden select-none touch-none"
-          onPointerDown={() => setSelected(null)}
-        >
-          <svg className="absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-            <SceneBackdrop scene={scene} vars={vars} tick={tick} heat={heat} objects={objects} />
-          </svg>
-          {objects.map(o => (
-            <div
-              key={o.id}
-              className={`absolute cursor-grab active:cursor-grabbing transition-shadow ${selected === o.id ? 'ring-2 ring-primary-300 rounded-xl' : ''} ${o.kind === 'slot' && hoverTarget === o.id ? 'ring-2 ring-success-400 rounded-xl animate-pulse' : ''}`}
-              style={{ left: `${o.x}%`, top: `${o.y}%`, width: `${o.w}%`, height: `${o.h}%` }}
-              onPointerDown={e => onPointerDown(e, o)}
-              onDoubleClick={() => {
-                const next = (o.rot + 30) % 360;
-                setObjects(prev => prev.map(p => p.id === o.id ? { ...p, rot: next } : p));
-                onAction({ type: 'rotate', objectId: o.id });
-                playSfx('click');
-              }}
-            />
-          ))}
-          {objects.map(o => (
-            <span
-              key={`label-${o.id}`}
-              className="absolute pointer-events-none text-[9px] font-semibold text-ink-body/90 bg-ink-bg/70 rounded px-1 -translate-x-1/2"
-              style={{ left: `${o.x + o.w / 2}%`, top: `${o.y - 3.5}%` }}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            className="btn-ghost !px-2.5 !py-2 text-xs min-h-[40px]"
+            onClick={() => setZoom(z => Number(Math.min(2.6, z + 0.25).toFixed(2)))}
+            title="Zoom in"
+            aria-label="Zoom in"
+          >
+            <ZoomIn size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost !px-2.5 !py-2 text-xs min-h-[40px]"
+            onClick={() => setZoom(z => Number(Math.max(0.75, z - 0.25).toFixed(2)))}
+            title="Zoom out"
+            aria-label="Zoom out"
+          >
+            <ZoomOut size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost !px-2.5 !py-2 text-xs min-h-[40px]"
+            onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}
+            title="Fit to screen"
+            aria-label="Reset zoom and pan"
+          >
+            <Maximize2 size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn-ghost !px-2.5 !py-2 text-xs min-h-[40px] whitespace-nowrap"
+            onClick={() => setShowLabels(s => !s)}
+            title={showLabels ? 'Hide component labels' : 'Show component labels'}
+          >
+            {showLabels ? <Eye size={14} /> : <EyeOff size={14} />}
+            <span className="hidden sm:inline">{showLabels ? 'Labels' : 'Hidden'}</span>
+          </button>
+          {environment.flows.length > 0 && (
+            <button
+              type="button"
+              className="btn-ghost !px-2.5 !py-2 text-xs min-h-[40px] whitespace-nowrap"
+              onClick={() => setPlaying(p => !p)}
+              title={playing ? 'Pause motion' : 'Play motion'}
             >
-              {o.kind === 'slot' ? '' : o.label}
-            </span>
-          ))}
-        </div>
-
-        <div className="w-44 shrink-0 space-y-3">
-          {scene.variables.length > 0 && (
-            <div className="rounded-xl bg-ink-card border border-white/10 p-3 space-y-3">
-              <p className="text-[10px] font-bold uppercase tracking-wide text-primary-300">Controls</p>
-              {scene.variables.map(v => (
-                <div key={v.name}>
-                  <div className="flex justify-between text-[10px] text-ink-muted mb-0.5"><span>{v.name}</span><span>{vars[v.name] ?? v.initial}{v.unit}</span></div>
-                  <input
-                    type="range" min={v.min} max={v.max} step={v.step} value={vars[v.name] ?? v.initial}
-                    onChange={e => { onVarChange(v.name, Number(e.target.value)); playSfx('click'); }}
-                    onPointerUp={() => onAction({ type: 'slider', name: v.name })}
-                    className="w-full accent-[#9F7BE0]"
-                  />
-                </div>
-              ))}
-            </div>
+              {playing ? <Pause size={14} /> : <Play size={14} />}
+              <span className="hidden sm:inline">{playing ? 'Pause' : 'Play'}</span>
+            </button>
           )}
-          <div className="rounded-xl bg-ink-card border border-white/10 p-3">
-            <p className="text-[10px] font-bold uppercase tracking-wide text-primary-300 mb-1">Selected</p>
-            {sel ? (
-              <div className="space-y-1.5">
-                <p className="text-sm font-semibold">{sel.label}</p>
-                <p className="text-[11px] text-ink-muted">Drag to move · double-click to rotate ({sel.rot}°)</p>
-              </div>
-            ) : <p className="text-xs text-ink-muted">Click any object to select it.</p>}
-          </div>
+          <button
+            type="button"
+            className="btn-ghost !px-2.5 !py-2 text-xs min-h-[40px] whitespace-nowrap"
+            onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); onResetScene(); }}
+            title="Reset scene"
+          >
+            <RotateCcw size={14} />
+            <span className="hidden sm:inline">Reset</span>
+          </button>
         </div>
       </div>
+
+      {/* Main interactive visual environment */}
+      <div
+        ref={containerRef}
+        onPointerDown={handleStagePointerDown}
+        className="relative w-full aspect-[16/10] min-h-[320px] max-h-[560px] rounded-2xl border border-white/10 overflow-hidden select-none touch-none cursor-grab active:cursor-grabbing"
+        style={{
+          background: `radial-gradient(circle at 50% 42%, ${environment.backdropGradient[1]}, ${environment.backdropGradient[0]})`,
+        }}
+      >
+        <svg
+          ref={svgRef}
+          className="w-full h-full block"
+          viewBox={viewBoxStr}
+          preserveAspectRatio="xMidYMid meet"
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor={environment.backdropGradient[0]} />
+              <stop offset="100%" stopColor={environment.backdropGradient[1]} />
+            </linearGradient>
+            <filter id="lab-glow" x="-25%" y="-25%" width="150%" height="150%">
+              <feGaussianBlur stdDeviation="4" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+          </defs>
+
+          <rect x="0" y="0" width={VIEW_W} height={VIEW_H} fill={`url(#${gradId})`} />
+
+          {/* Optional domain grid overlay */}
+          <GridOverlay kind={environment.gridOverlay} />
+
+          {/* Background structural illustration */}
+          <g aria-hidden="true">
+            {environment.backdropShapes.map((p, idx) => renderPrimitive(p, `bg-${idx}`))}
+          </g>
+
+          {/* Animated scientific/conceptual flows */}
+          <g aria-hidden="true">
+            {environment.flows.map(flow => {
+              const gateOpen = flow.requiresOpenId
+                ? (componentStates[flow.requiresOpenId]?.isOpen ?? true)
+                : true;
+              const vVal = flow.variableKey && vars[flow.variableKey] !== undefined
+                ? (() => {
+                    const meta = environment.variables.find(v => v.name === flow.variableKey);
+                    if (!meta) return 1;
+                    return 0.4 + ((vars[flow.variableKey] - meta.min) / Math.max(1e-5, meta.max - meta.min)) * 1.4;
+                  })()
+                : varScale;
+              return (
+                <FlowRenderer
+                  key={flow.id}
+                  flow={flow}
+                  active={gateOpen}
+                  speedScale={vVal}
+                  tick={tick}
+                />
+              );
+            })}
+          </g>
+
+          {/* Interactive independent components */}
+          {environment.components.map(comp => {
+            const state = componentStates[comp.id] ?? {
+              offsetX: 0,
+              offsetY: 0,
+              rotation: comp.initialRotation ?? 0,
+              isOpen: comp.initialOpen ?? true,
+            };
+            const cx = comp.x * 10;
+            const cy = comp.y * 6.2;
+            const bw = comp.w * 10;
+            const bh = comp.h * 6.2;
+            const isSelected = selectedId === comp.id;
+            const isHovered = hoveredId === comp.id;
+            const isSolved = solvedObjectIds.includes(comp.id);
+            const activeShapes = state.isOpen && comp.openShapes?.length ? comp.openShapes : comp.shapes;
+
+            return (
+              <g
+                key={comp.id}
+                role="button"
+                tabIndex={0}
+                aria-label={`${comp.name}: ${comp.category}`}
+                className="cursor-pointer focus:outline-none"
+                transform={`translate(${state.offsetX}, ${state.offsetY}) rotate(${state.rotation}, ${cx}, ${cy})`}
+                onPointerDown={e => handleComponentPointerDown(e, comp)}
+                onPointerEnter={() => setHoveredId(comp.id)}
+                onPointerLeave={() => setHoveredId(h => (h === comp.id ? null : h))}
+                onDoubleClick={e => {
+                  e.stopPropagation();
+                  if (comp.canRotate) {
+                    onUpdateComponentState(comp.id, { rotation: (state.rotation + 15) % 360 });
+                  } else if (comp.canOpenClose) {
+                    onUpdateComponentState(comp.id, { isOpen: !state.isOpen });
+                  }
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectComponent(comp.id);
+                  }
+                }}
+              >
+                {/* Component artwork */}
+                <g
+                  filter={isSelected ? 'url(#lab-glow)' : undefined}
+                  opacity={comp.canOpenClose && !comp.openShapes?.length && state.isOpen ? 0.55 : 1}
+                >
+                  {activeShapes.map((p, idx) => renderPrimitive(p, `${comp.id}-${idx}`))}
+                </g>
+
+                {comp.canOpenClose && (
+                  <g transform={`translate(${cx - bw / 2 + 24}, ${cy - bh / 2 + 11})`} pointerEvents="none">
+                    <rect
+                      x="-20"
+                      y="-9"
+                      width="40"
+                      height="18"
+                      rx="5"
+                      fill={state.isOpen ? 'rgba(16, 185, 129, 0.9)' : 'rgba(245, 158, 11, 0.9)'}
+                    />
+                    <text x="0" y="3" textAnchor="middle" fontSize="9.5" fontWeight="700" fill="#0B0F17">
+                      {state.isOpen ? 'OPEN' : 'SHUT'}
+                    </text>
+                  </g>
+                )}
+
+                {/* Interactive hit zone & visual selection ring */}
+                <rect
+                  x={cx - bw / 2}
+                  y={cy - bh / 2}
+                  width={bw}
+                  height={bh}
+                  rx={14}
+                  fill="rgba(255,255,255,0.001)"
+                  stroke={isSelected ? comp.accentColor : isHovered ? `${comp.accentColor}AA` : 'rgba(255,255,255,0.12)'}
+                  strokeWidth={isSelected ? 3 : isHovered ? 2 : 1}
+                  strokeDasharray={isSelected ? undefined : '5 4'}
+                />
+
+                {/* Corner status indicator */}
+                {isSolved && (
+                  <g transform={`translate(${cx + bw / 2 - 8}, ${cy - bh / 2 + 8})`}>
+                    <circle cx="0" cy="0" r="9" fill="#10B981" stroke="#0F172A" strokeWidth="2" />
+                    <path d="M -3.5 0 L -1 2.8 L 4 -2.5" fill="none" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  </g>
+                )}
+
+                {/* Label pill */}
+                {showLabels && (
+                  <g transform={`translate(${cx}, ${cy + bh / 2 + 16})`} pointerEvents="none">
+                    <rect
+                      x={-Math.max(46, comp.shortLabel.length * 4.2 + 12)}
+                      y={-11}
+                      width={Math.max(92, comp.shortLabel.length * 8.4 + 24)}
+                      height={22}
+                      rx={6}
+                      fill={isSelected ? comp.accentColor : 'rgba(13, 10, 24, 0.86)'}
+                      stroke={isSelected ? '#FFFFFF' : `${comp.accentColor}88`}
+                      strokeWidth="1.2"
+                    />
+                    <text
+                      x="0"
+                      y="3.5"
+                      textAnchor="middle"
+                      fontSize="11.5"
+                      fontWeight="700"
+                      fill={isSelected ? '#0F0A1A' : '#F3EEFF'}
+                    >
+                      {comp.shortLabel}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+
+        {/* Bottom-left live formula overlay when present */}
+        {environment.dynamicFormula?.expression && (
+          <div className="pointer-events-none absolute left-3 bottom-3 rounded-xl bg-ink-card/90 backdrop-blur-md border hairline shadow-card px-3 py-1.5 text-xs">
+            <span className="text-ink-muted mr-2">{environment.dynamicFormula.label}:</span>
+            <span className="font-mono text-primary-200">{environment.dynamicFormula.expression}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Quick component explorer buttons (accessible on mobile & keyboard) */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-semibold text-ink-muted mr-1">Parts in scene:</span>
+        {environment.components.map(comp => {
+          const isSelected = selectedId === comp.id;
+          const isSolved = solvedObjectIds.includes(comp.id);
+          return (
+            <button
+              key={comp.id}
+              type="button"
+              onClick={() => onSelectComponent(comp.id)}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors min-h-[36px] ${
+                isSelected
+                  ? 'bg-primary-500/25 border-primary-300 text-ink-text font-semibold'
+                  : 'bg-ink-bg2 border hairline text-ink-body hover:border-primary-300/40'
+              }`}
+            >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: comp.accentColor }}
+                aria-hidden="true"
+              />
+              <span>{comp.name}</span>
+              {isSolved && <CheckCircle2 size={13} className="text-success-400 shrink-0" />}
+              {comp.canOpenClose && <DoorOpen size={12} className="text-ink-muted shrink-0" />}
+              {comp.canRotate && <RotateCw size={12} className="text-ink-muted shrink-0" />}
+              {comp.canMove && <Move size={12} className="text-ink-muted shrink-0" />}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Environment variable sliders */}
+      {environment.variables.length > 0 && (
+        <div className="card p-4 grid grid-cols-1 md:grid-cols-3 gap-4">
+          {environment.variables.map(v => {
+            const val = vars[v.name] ?? v.initial;
+            return (
+              <div key={v.name} className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-ink-text">{v.name}</span>
+                  <span className="font-mono tabular-nums text-primary-300 font-semibold">
+                    {val} {v.unit}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={v.min}
+                  max={v.max}
+                  step={v.step}
+                  value={val}
+                  onChange={e => onVarChange(v.name, Number(e.target.value))}
+                  className="w-full accent-[#9F7BE0] cursor-pointer"
+                />
+                {v.effectSummary && (
+                  <p className="text-[11px] text-ink-muted leading-snug">{v.effectSummary}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
-/* Backdrop + object visuals per scene kind */
-function SceneBackdrop({ scene, vars, tick, heat, objects }: {
-  scene: LabScene; vars: Record<string, number>; tick: number; heat: number; objects: SceneObject[];
+/* =========================== SVG Helpers =========================== */
+
+function GridOverlay({ kind }: { kind: LabEnvironment['gridOverlay'] }) {
+  if (kind === 'none') return null;
+
+  if (kind === 'orbital') {
+    return (
+      <g opacity="0.22" stroke="#9F7BE0" strokeWidth="1" fill="none">
+        <circle cx="500" cy="310" r="95" strokeDasharray="4 6" />
+        <circle cx="500" cy="310" r="175" strokeDasharray="4 6" />
+        <circle cx="500" cy="310" r="255" strokeDasharray="4 6" />
+        <circle cx="500" cy="310" r="345" strokeDasharray="4 6" />
+      </g>
+    );
+  }
+
+  if (kind === 'timeline') {
+    return (
+      <g opacity="0.25" stroke="#B69AEF" strokeWidth="1">
+        <line x1="60" y1="310" x2="940" y2="310" strokeDasharray="6 4" />
+        {[150, 325, 500, 675, 850].map(x => (
+          <line key={x} x1={x} y1="295" x2={x} y2="325" />
+        ))}
+      </g>
+    );
+  }
+
+  // coordinate or blueprint
+  const stroke = kind === 'blueprint' ? 'rgba(96, 165, 250, 0.16)' : 'rgba(182, 154, 239, 0.14)';
+  return (
+    <g stroke={stroke} strokeWidth="1">
+      {Array.from({ length: 19 }, (_, i) => (
+        <line key={`vx-${i}`} x1={(i + 1) * 50} y1="0" x2={(i + 1) * 50} y2={VIEW_H} />
+      ))}
+      {Array.from({ length: 11 }, (_, i) => (
+        <line key={`hy-${i}`} x1="0" y1={(i + 1) * 50} x2={VIEW_W} y2={(i + 1) * 50} />
+      ))}
+      {kind === 'coordinate' && (
+        <>
+          <line x1="500" y1="20" x2="500" y2="600" stroke="rgba(196, 165, 255, 0.38)" strokeWidth="1.5" />
+          <line x1="20" y1="310" x2="980" y2="310" stroke="rgba(196, 165, 255, 0.38)" strokeWidth="1.5" />
+        </>
+      )}
+    </g>
+  );
+}
+
+function FlowRenderer({
+  flow,
+  active,
+  speedScale,
+  tick,
+}: {
+  flow: FlowStream;
+  active: boolean;
+  speedScale: number;
+  tick: number;
 }) {
-  const jig = (i: number, amp: number) => Math.sin(tick * 0.35 + i * 1.7) * amp * (0.4 + heat);
-  switch (scene.kind) {
-    case 'motion': {
-      const F = vars['Force'] ?? 0, m = vars['Mass'] ?? 1, fr = vars['Friction'] ?? 0;
-      const a = Math.max(0, (F - fr) / m);
-      return (
-        <g>
-          <line x1="2" y1="82" x2="98" y2="82" stroke="rgba(189,176,214,0.5)" strokeWidth="0.8" />
-          <text x="6" y="12" fill="#B69AEF" fontSize="3.8">a = (F − f)/m = ({F} − {fr})/{m} = {a.toFixed(2)} m/s²</text>
-          <text x="6" y="90" fill="#71677F" fontSize="3">Energy of motion grows with speed — watch the trolley cover more ground per second.</text>
-        </g>
-      );
+  const pathRef = useRef<SVGPathElement>(null);
+  const [length, setLength] = useState(0);
+
+  useEffect(() => {
+    if (!pathRef.current) return;
+    try {
+      const len = pathRef.current.getTotalLength();
+      if (Number.isFinite(len) && len > 0) setLength(len);
+    } catch {
+      setLength(0);
     }
-    case 'circuit': {
-      const V = vars['Voltage'] ?? 0, R = vars['Resistance'] ?? 1;
-      const I = V / R;
-      const glow = Math.min(1, I / 2);
-      return (
-        <g>
-          <rect x="4" y="8" width="92" height="70" rx="4" fill="none" stroke="rgba(159,123,224,0.5)" strokeWidth="0.7" />
-          {Array.from({ length: 10 }, (_, i) => (
-            <circle key={i} cx={8 + ((i * 9.5 + tick * (0.4 + I * 0.5)) % 84)} cy={43 + Math.sin(tick * 0.3 + i) * 12} r={0.9 + glow} fill={`rgba(196,165,255,${0.3 + glow * 0.5})`} />
-          ))}
-          <text x="6" y="90" fill="#71677F" fontSize="3">I = V/R = {V}/{R} = {I.toFixed(2)} A — moving dots are charge carriers; their speed is the current.</text>
-        </g>
-      );
+  }, [flow.pathD]);
+
+  const points = useMemo(() => {
+    if (!active || length <= 0 || !pathRef.current) return [];
+    const count = Math.max(2, Math.min(12, flow.particleCount));
+    const speed = flow.baseSpeed * speedScale;
+    const pts: { x: number; y: number }[] = [];
+    for (let i = 0; i < count; i++) {
+      const progress = ((tick * speed * 0.22) + i / count) % 1;
+      try {
+        const pt = pathRef.current.getPointAtLength(progress * length);
+        pts.push({ x: pt.x, y: pt.y });
+      } catch {
+        /* ignore invalid path */
+      }
     }
-    case 'cell':
+    return pts;
+  }, [active, length, flow.particleCount, flow.baseSpeed, speedScale, tick]);
+
+  return (
+    <g>
+      <path
+        ref={pathRef}
+        d={flow.pathD}
+        fill="none"
+        stroke={flow.color}
+        strokeOpacity={active ? 0.32 : 0.12}
+        strokeWidth="3"
+        strokeDasharray="6 6"
+        strokeLinecap="round"
+      />
+      {points.map((pt, i) => (
+        <circle
+          key={i}
+          cx={pt.x}
+          cy={pt.y}
+          r={4.2}
+          fill={flow.color}
+          opacity={0.92}
+        />
+      ))}
+    </g>
+  );
+}
+
+function renderPrimitive(p: SvgPrimitive, key: string) {
+  const common = {
+    fill: p.fill ?? 'rgba(159, 123, 224, 0.25)',
+    stroke: p.stroke ?? 'rgba(196, 165, 255, 0.7)',
+    strokeWidth: p.strokeWidth ?? 2,
+    opacity: p.opacity ?? 1,
+    strokeDasharray: p.dashed ? '6 4' : undefined,
+    transform: p.rotation ? `rotate(${p.rotation} ${p.cx ?? (p.x ?? 0) + (p.w ?? 0) / 2} ${p.cy ?? (p.y ?? 0) + (p.h ?? 0) / 2})` : undefined,
+  };
+
+  switch (p.kind) {
+    case 'rect':
       return (
-        <g>
-          {objects.filter(o => o.kind === 'membrane').map(o => (
-            <ellipse key={o.id} cx={o.x + o.w / 2} cy={o.y + o.h / 2} rx={o.w / 2} ry={o.h / 2} fill="rgba(76,201,141,0.10)" stroke="#4CC98D" strokeWidth="0.8" />
-          ))}
-          <text x="6" y="94" fill="#71677F" fontSize="3">Drag each organelle to its labelled spot — position matters because function follows location.</text>
-        </g>
+        <rect
+          key={key}
+          x={p.x ?? 0}
+          y={p.y ?? 0}
+          width={p.w ?? 60}
+          height={p.h ?? 40}
+          rx={p.rxCorner ?? 6}
+          {...common}
+        />
       );
-    case 'molecules': {
-      const T = vars['Temperature'] ?? 20;
+    case 'circle':
+      return <circle key={key} cx={p.cx ?? 500} cy={p.cy ?? 310} r={p.r ?? 30} {...common} />;
+    case 'ring':
       return (
-        <g>
-          {Array.from({ length: 14 }, (_, i) => (
-            <circle key={i} cx={12 + ((i * 6.7 + tick * (0.2 + heat * 1.4)) % 78)} cy={30 + 45 * ((i % 5) / 5) + jig(i, 3)} r="1.3" fill="rgba(196,165,255,0.55)" />
-          ))}
-          <text x="6" y="94" fill="#71677F" fontSize="3">At {T}°C the particles’ average speed is {T < 30 ? 'slow' : T < 70 ? 'moderate' : 'fast'} — temperature measures that motion.</text>
-        </g>
+        <circle
+          key={key}
+          cx={p.cx ?? 500}
+          cy={p.cy ?? 310}
+          r={p.r ?? 60}
+          {...common}
+          fill="none"
+        />
       );
-    }
-    case 'geometry':
+    case 'ellipse':
       return (
-        <g>
-          <line x1="4" y1="94" x2="96" y2="94" stroke="rgba(189,176,214,0.3)" strokeWidth="0.4" />
-          <text x="6" y="90" fill="#71677F" fontSize="3">Rotation and scaling never distort a shape — they move or resize it rigidly.</text>
-        </g>
+        <ellipse
+          key={key}
+          cx={p.cx ?? 500}
+          cy={p.cy ?? 310}
+          rx={p.rx ?? 60}
+          ry={p.ry ?? 35}
+          {...common}
+        />
       );
-    case 'cycle': {
-      const h = vars['Heat'] ?? 50;
+    case 'polygon':
+      return <polygon key={key} points={p.points ?? '500,250 550,340 450,340'} {...common} />;
+    case 'path':
       return (
-        <g>
-          {Array.from({ length: 8 }, (_, i) => (
-            <line key={i} x1={26 + i * 2} y1={30 + ((tick * (0.3 + h / 60) + i * 7) % 40)} x2={26 + i * 2} y2={36 + ((tick * (0.3 + h / 60) + i * 7) % 40)} stroke="rgba(105,180,255,0.5)" strokeWidth="0.6" />
-          ))}
-          <text x="6" y="94" fill="#71677F" fontSize="3">Rising blue streaks are water vapour leaving the surface — faster when heat is higher.</text>
-        </g>
+        <path
+          key={key}
+          d={p.d ?? ''}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          {...common}
+        />
       );
-    }
-    case 'market': {
-      const ds = (vars['Demand shift'] ?? 0) / 100;
+    case 'line':
       return (
-        <g>
-          <line x1="8" y1="88" x2="94" y2="88" stroke="rgba(189,176,214,0.4)" strokeWidth="0.5" />
-          <line x1="8" y1="10" x2="8" y2="88" stroke="rgba(189,176,214,0.4)" strokeWidth="0.5" />
-          <text x="80" y="94" fill="#71677F" fontSize="3">Quantity →</text>
-          <text x="1" y="9" fill="#71677F" fontSize="3">Price</text>
-          <text x="30" y={20 - ds * 6} fill="#B69AEF" fontSize="3.4">Demand curve {ds >= 0 ? 'shifted right' : 'shifted left'}</text>
-        </g>
+        <line
+          key={key}
+          x1={p.x1 ?? 0}
+          y1={p.y1 ?? 0}
+          x2={p.x2 ?? 100}
+          y2={p.y2 ?? 100}
+          strokeLinecap="round"
+          {...common}
+        />
       );
-    }
-    case 'sorting':
+    case 'text':
       return (
-        <g>
-          <line x1="8" y1="78" x2="92" y2="78" stroke="rgba(182,154,239,0.45)" strokeWidth="0.6" strokeDasharray="3 2" />
-          <text x="6" y="90" fill="#71677F" fontSize="3">Drag and arrange items in order — compare positions step by step.</text>
-        </g>
+        <text
+          key={key}
+          x={p.x ?? 500}
+          y={p.y ?? 310}
+          fontSize={p.fontSize ?? 14}
+          fontWeight="600"
+          fill={p.fill && p.fill !== 'none' ? p.fill : '#E6DDF7'}
+          opacity={p.opacity ?? 0.9}
+          textAnchor="middle"
+        >
+          {p.text ?? ''}
+        </text>
       );
     default:
       return null;

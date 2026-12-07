@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Layers, Sparkles, Loader2, Shuffle, RotateCcw, ChevronLeft, ChevronRight,
-  CheckCircle2, Flame, Mic, CalendarClock, HelpCircle,
+  CheckCircle2, Flame, Mic, CalendarClock, HelpCircle, AlertTriangle, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { Progress } from '@/components/ui';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { isRtlLanguage } from '@/lib/i18n';
 import { createInitialScheduleItem } from '@/lib/spaced-repetition';
 import {
@@ -62,6 +62,8 @@ export function FlashcardsTool({
   const [cursor, setCursor] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [showHint, setShowHint] = useState(false);
+  const busyRef = useRef(false);
+  const lastAutoSignalRef = useRef<number>(0);
 
   useEffect(() => {
     if (initialArtifact) {
@@ -82,6 +84,7 @@ export function FlashcardsTool({
   }, [savedSets, activeSet]);
 
   const generate = async () => {
+    if (busyRef.current) return;
     const cleanTopic = topic.trim();
     if (!cleanTopic && !sourceText.trim()) {
       setError('Enter a topic or upload/paste study material first.');
@@ -91,6 +94,7 @@ export function FlashcardsTool({
       setError('Select at least one flashcard type.');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -145,16 +149,23 @@ export function FlashcardsTool({
       logActivity({ kind: 'lesson', title: `Flashcards: ${saved.title}`, subject: saved.subject });
       toast({ text: `Generated ${cards.length} flashcards for "${saved.title}"`, tone: 'success' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not generate flashcards.';
+      const msg = formatAiErrorMessage(err, 'Could not generate flashcards.');
       setError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   useEffect(() => {
-    if (autoGenerateSignal && autoGenerateSignal > 0 && (topic.trim() || sourceText.trim())) {
+    if (
+      autoGenerateSignal &&
+      autoGenerateSignal > 0 &&
+      autoGenerateSignal !== lastAutoSignalRef.current &&
+      (topic.trim() || sourceText.trim())
+    ) {
+      lastAutoSignalRef.current = autoGenerateSignal;
       generate();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -339,7 +350,14 @@ export function FlashcardsTool({
         <button type="button" className="btn-primary" onClick={generate} disabled={busy}>
           {busy ? <><Loader2 size={16} className="animate-spin" /> Generating Flashcards…</> : <><Sparkles size={16} /> Generate {count} Flashcards</>}
         </button>
-        {error && <p className="text-xs text-error-300">{error}</p>}
+        {error && (
+          <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-error-300 flex items-center gap-2"><AlertTriangle size={14} className="shrink-0" /> {error}</p>
+            <button type="button" className="btn-secondary text-xs !py-1.5" onClick={generate} disabled={busy}>
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Active Study Deck */}

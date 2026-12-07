@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Settings as SettingsIcon, Sun, Moon, Focus, PartyPopper, Bell, User, Globe, Save, Plus, Check } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageHeader } from '@/components/ui';
@@ -6,7 +6,7 @@ import { curriculumOptions, subjectOptions, gradeOptions, countryOptions } from 
 import { buildAvailableSubjects, languageOptions } from '@/lib/i18n';
 
 export default function SettingsPage() {
-  const { profile, updateProfile, toggleTheme, toggleFocusMode, playful, toast, tr } = useApp();
+  const { profile, updateProfile, theme, playful, toast, tr } = useApp();
   const initialLang = profile?.language ?? 'en';
   const isPresetLang = languageOptions.some(l => l.code === initialLang);
   const [form, setForm] = useState({
@@ -18,8 +18,29 @@ export default function SettingsPage() {
   const [customSubject, setCustomSubject] = useState('');
   const [customLangInput, setCustomLangInput] = useState(isPresetLang ? '' : initialLang);
   const [customLangMode, setCustomLangMode] = useState(!isPresetLang);
+  const [dirty, setDirty] = useState(false);
 
-  const set = (k: keyof typeof form, v: string | number) => setForm(f => ({ ...f, [k]: v }));
+  useEffect(() => {
+    if (dirty || !profile) return;
+    const lang = profile.language ?? 'en';
+    const preset = languageOptions.some(l => l.code === lang);
+    setForm({
+      full_name: profile.full_name ?? '',
+      nickname: profile.nickname ?? '',
+      age: profile.age ?? 14,
+      grade: profile.grade ?? 'Grade 9',
+      country: profile.country ?? 'Saudi Arabia',
+      curriculum: profile.curriculum ?? 'British Curriculum / IGCSE',
+      language: lang,
+    });
+    setCustomLangMode(!preset);
+    setCustomLangInput(preset ? '' : lang);
+  }, [profile, dirty]);
+
+  const set = (k: keyof typeof form, v: string | number) => {
+    setDirty(true);
+    setForm(f => ({ ...f, [k]: v }));
+  };
 
   const toggleSubject = (s: string) => {
     if (!profile) return;
@@ -155,22 +176,22 @@ export default function SettingsPage() {
       <div className="card p-6">
         <h3 className="font-bold mb-4">Appearance &amp; learning mode</h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <button onClick={toggleTheme} className={`rounded-2xl border p-5 text-left transition-all ${profile?.theme === 'dark' ? 'border-primary-300/60 bg-primary-500/10' : 'border-white/10 bg-ink-bg2'}`}>
+          <button type="button" onClick={() => updateProfile({ theme: 'dark' })} className={`rounded-2xl border p-5 text-left transition-all ${theme === 'dark' ? 'border-primary-400/70 bg-primary-500/10 shadow-glow' : 'border-white/10 bg-ink-bg2'}`}>
             <Moon size={20} className="text-primary-300" />
             <p className="mt-2 font-bold">Dark Mode</p>
-            <p className="text-xs text-ink-muted mt-1">Deep purple interface (currently {profile?.theme === 'dark' ? 'on' : 'off'})</p>
+            <p className="text-xs text-ink-muted mt-1">Deep purple interface (currently {theme === 'dark' ? 'on' : 'off'})</p>
           </button>
-          <button onClick={toggleTheme} className={`rounded-2xl border p-5 text-left transition-all ${profile?.theme === 'light' ? 'border-primary-300/60 bg-primary-500/10' : 'border-white/10 bg-ink-bg2'}`}>
+          <button type="button" onClick={() => updateProfile({ theme: 'light' })} className={`rounded-2xl border p-5 text-left transition-all ${theme === 'light' ? 'border-primary-400/70 bg-primary-500/10 shadow-glow' : 'border-white/10 bg-ink-bg2'}`}>
             <Sun size={20} className="text-warning-300" />
             <p className="mt-2 font-bold">Light Mode</p>
-            <p className="text-xs text-ink-muted mt-1">Bright, high-contrast interface (currently {profile?.theme === 'light' ? 'on' : 'off'})</p>
+            <p className="text-xs text-ink-muted mt-1">Bright, high-contrast interface (currently {theme === 'light' ? 'on' : 'off'})</p>
           </button>
-          <button onClick={toggleFocusMode} className={`rounded-2xl border p-5 text-left transition-all ${!playful ? 'border-primary-300/60 bg-primary-500/10' : 'border-white/10 bg-ink-bg2'}`}>
+          <button type="button" onClick={() => updateProfile({ focus_mode: true })} className={`rounded-2xl border p-5 text-left transition-all ${!playful ? 'border-primary-400/70 bg-primary-500/10' : 'border-white/10 bg-ink-bg2'}`}>
             <Focus size={20} className="text-primary-300" />
             <p className="mt-2 font-bold">Focus Mode</p>
             <p className="text-xs text-ink-muted mt-1">Calm, minimal-distraction learning</p>
           </button>
-          <button onClick={toggleFocusMode} className={`rounded-2xl border p-5 text-left transition-all ${playful ? 'border-primary-300/60 bg-primary-500/10' : 'border-white/10 bg-ink-bg2'}`}>
+          <button type="button" onClick={() => updateProfile({ focus_mode: false })} className={`rounded-2xl border p-5 text-left transition-all ${playful ? 'border-primary-400/70 bg-primary-500/10' : 'border-white/10 bg-ink-bg2'}`}>
             <PartyPopper size={20} className="text-warning-300" />
             <p className="mt-2 font-bold">Playful Mode</p>
             <p className="text-xs text-ink-muted mt-1">Friendly feedback and encouraging messages</p>

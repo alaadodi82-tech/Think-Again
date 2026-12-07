@@ -25,6 +25,19 @@
     <meta name="twitter:image" content="https://bolt.new/static/og_default.png" />
   </head>
   <body>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('thinkagain_workspace_profile_v1');
+          if (raw) {
+            var p = JSON.parse(raw);
+            if (p && p.theme === 'light') {
+              document.documentElement.classList.add('light');
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

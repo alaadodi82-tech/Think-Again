@@ -75,7 +75,7 @@ export function Modal({ open, onClose, title, children, wide }: { open: boolean;
       <div className={`relative card p-6 w-full ${wide ? 'max-w-2xl' : 'max-w-lg'} max-h-[85vh] overflow-y-auto scrollbar-thin animate-fadeUp shadow-panel`}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-lg font-bold flex items-center gap-2"><Sparkles size={18} className="text-primary-300" />{title}</h3>
-          <button onClick={onClose} className="p-2 rounded-lg text-ink-muted hover:text-white hover:bg-white/10 transition-colors" aria-label="Close">
+          <button onClick={onClose} className="p-2 rounded-lg text-ink-muted hover:text-ink-text hover:bg-white/10 transition-colors" aria-label="Close">
             <X size={18} />
           </button>
         </div>
@@ -93,7 +93,7 @@ export function Tabs({ tabs, active, onChange }: { tabs: string[]; active: strin
           key={t}
           onClick={() => onChange(t)}
           className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap transition-all ${
-            active === t ? 'bg-primary-500 text-white shadow-glow' : 'text-ink-muted hover:text-white hover:bg-white/5'
+            active === t ? 'bg-primary-500 text-white shadow-glow' : 'text-ink-muted hover:text-ink-text hover:bg-white/5'
           }`}
         >
           {t}

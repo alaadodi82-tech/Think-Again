@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Images, Sparkles, Loader2, Download, RefreshCcw, Save } from 'lucide-react';
+import { Images, Sparkles, Loader2, Download, RefreshCcw, Save, AlertTriangle, RefreshCw } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { exportSvgAsPdf, exportSvgAsPng } from '@/lib/export-utils';
 import { isRtlLanguage } from '@/lib/i18n';
 import {
@@ -50,6 +50,8 @@ export function InfographicsTool({
   const [exporting, setExporting] = useState<'png' | 'pdf' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [artifact, setArtifact] = useState<SavedInfographicArtifact | null>(initialArtifact ?? null);
+  const busyRef = useRef(false);
+  const lastAutoSignalRef = useRef<number>(0);
 
   useEffect(() => {
     if (initialArtifact) {
@@ -58,12 +60,14 @@ export function InfographicsTool({
   }, [initialArtifact]);
 
   const generate = async (overrideLayout?: 'auto' | InfographicLayout) => {
+    if (busyRef.current) return;
     const cleanTopic = topic.trim();
     if (!cleanTopic && !sourceText.trim()) {
       setError('Enter a topic or upload/paste study material first.');
       return;
     }
     const chosenLayout = overrideLayout ?? layoutChoice;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -117,16 +121,23 @@ export function InfographicsTool({
       logActivity({ kind: 'lesson', title: `Infographic: ${saved.title}`, subject: saved.subject });
       toast({ text: `Created ${resolvedLayout} infographic for "${saved.title}"`, tone: 'success' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not generate visual infographic.';
+      const msg = formatAiErrorMessage(err, 'Could not generate visual infographic.');
       setError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   useEffect(() => {
-    if (autoGenerateSignal && autoGenerateSignal > 0 && (topic.trim() || sourceText.trim())) {
+    if (
+      autoGenerateSignal &&
+      autoGenerateSignal > 0 &&
+      autoGenerateSignal !== lastAutoSignalRef.current &&
+      (topic.trim() || sourceText.trim())
+    ) {
+      lastAutoSignalRef.current = autoGenerateSignal;
       generate();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -196,7 +207,14 @@ export function InfographicsTool({
             </button>
           )}
         </div>
-        {error && <p className="text-xs text-error-300">{error}</p>}
+        {error && (
+          <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-error-300 flex items-center gap-2"><AlertTriangle size={14} className="shrink-0" /> {error}</p>
+            <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => generate()} disabled={busy}>
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {artifact && (

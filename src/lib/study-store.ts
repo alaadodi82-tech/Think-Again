@@ -164,7 +164,7 @@ const REVISION_PREFIX = 'thinkagain_revision_schedule_v1';
 
 async function currentUid(): Promise<string> {
   const user = await getSessionUser().catch(() => null);
-  return user?.id ?? 'local-user';
+  return user?.id ?? 'guest-student';
 }
 
 function readLocal<T>(key: string, fallback: T): T {
@@ -223,7 +223,7 @@ export async function saveStudyArtifact<T extends AnySavedArtifact>(
   const next = [artifact, ...current.filter(x => x.id !== artifact.id)].slice(0, 60);
   writeLocal(key, next);
 
-  // Also persist remotely in generated_maps (owner-scoped RLS)
+  // Also persist remotely on the workspace
   try {
     const existingRemote = await loadGeneratedMaps();
     for (const row of existingRemote) {

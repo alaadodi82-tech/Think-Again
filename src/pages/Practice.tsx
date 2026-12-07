@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ClipboardList, ChevronLeft, ChevronRight, CheckCircle2, XCircle,
-  Target, Lightbulb, Loader2, AlertTriangle, Sparkles, CalendarClock,
+  Target, Lightbulb, Loader2, AlertTriangle, Sparkles, CalendarClock, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageHeader, Progress, StatCard } from '@/components/ui';
 import { normaliseAnswer, subjectOptions, type QuizQuestion } from '@/lib/content';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import { buildAvailableSubjects, languageOptions, resolveLanguageLabel } from '@/lib/i18n';
 import { createInitialScheduleItem } from '@/lib/spaced-repetition';
 import { loadRevisionSchedule, persistRevisionSchedule } from '@/lib/study-store';
@@ -52,6 +52,9 @@ export default function Practice() {
   const [loading, setLoading] = useState(false);
   const [grading, setGrading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [gradeError, setGradeError] = useState<string | null>(null);
+  const loadingRef = useRef(false);
+  const gradingRef = useRef(false);
   const [clarification, setClarification] = useState<{ question: string; suggestions: string[] } | null>(null);
 
   const [quiz, setQuiz] = useState<QuizQuestion[] | null>(null);
@@ -85,6 +88,7 @@ export default function Practice() {
   }, [studyIntent]);
 
   const start = async (topicOverride?: string) => {
+    if (loadingRef.current) return;
     const cleanTopic = (topicOverride ?? topic).trim();
     if (!cleanTopic) {
       setError('Enter any topic you want to practise first.');
@@ -99,8 +103,10 @@ export default function Practice() {
       return;
     }
 
+    loadingRef.current = true;
     setLoading(true);
     setError(null);
+    setGradeError(null);
     setClarification(null);
 
     try {
@@ -135,10 +141,11 @@ export default function Practice() {
       setAiGrades({});
       setSubmitted(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not generate quiz.';
+      const msg = formatAiErrorMessage(err, 'Could not generate quiz.');
       setError(msg);
       toast({ text: msg, tone: 'error' });
     } finally {
+      loadingRef.current = false;
       setLoading(false);
     }
   };
@@ -260,9 +267,14 @@ export default function Practice() {
           )}
 
           {error && (
-            <p className="mt-4 text-sm text-error-300 flex items-center gap-2">
-              <AlertTriangle size={15} className="shrink-0" /> {error}
-            </p>
+            <div className="mt-4 rounded-xl bg-error-500/10 border border-error-500/30 p-3 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm text-error-300 flex items-center gap-2">
+                <AlertTriangle size={15} className="shrink-0" /> {error}
+              </p>
+              <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => start()} disabled={loading}>
+                <RefreshCw size={12} /> Retry
+              </button>
+            </div>
           )}
 
           <button className="btn-primary mt-8 px-8 py-3" onClick={() => start()} disabled={loading}>
@@ -283,7 +295,8 @@ export default function Practice() {
 
   const score = quiz.filter(isQuestionCorrect).length;
 
-  const finish = async () => {
+  const finish = async (allowLocalFallback = false) => {
+    if (gradingRef.current) return;
     const openItems = quiz
       .filter(qq => !qq.options && qq.type !== 'True or False')
       .map(qq => ({
@@ -294,8 +307,10 @@ export default function Practice() {
         userAnswer: answers[qq.id] ?? '',
       }));
 
-    if (openItems.length > 0) {
+    if (openItems.length > 0 && !allowLocalFallback) {
+      gradingRef.current = true;
       setGrading(true);
+      setGradeError(null);
       try {
         const graded = await postAiJson<{ results: GradeResult[] }>('/api/ai/quiz/grade', {
           topic: activeTopic,
@@ -311,16 +326,18 @@ export default function Practice() {
         setSubmitted(true);
         logActivity({ kind: 'quiz', title: `Completed quiz: ${activeTopic}`, subject: activeSubject, score: Math.round((totalOk / quiz.length) * 100) });
         toast({ text: `Quiz submitted: ${totalOk}/${quiz.length} correct`, tone: 'success' });
-      } catch {
-        setSubmitted(true);
-        logActivity({ kind: 'quiz', title: `Completed quiz: ${activeTopic}`, subject: activeSubject, score: Math.round((score / quiz.length) * 100) });
-        toast({ text: `Quiz submitted: ${score}/${quiz.length} correct`, tone: 'success' });
+      } catch (err) {
+        const msg = formatAiErrorMessage(err, 'Could not grade open-ended answers with AI right now. Your answers have been preserved.');
+        setGradeError(msg);
+        toast({ text: msg, tone: 'error' });
       } finally {
+        gradingRef.current = false;
         setGrading(false);
       }
       return;
     }
 
+    setGradeError(null);
     setSubmitted(true);
     logActivity({ kind: 'quiz', title: `Completed quiz: ${activeTopic}`, subject: activeSubject, score: Math.round((score / quiz.length) * 100) });
     toast({ text: `Quiz submitted: ${score}/${quiz.length} correct`, tone: 'success' });
@@ -415,7 +432,7 @@ export default function Practice() {
             const on = answers[q.id] === String(oi);
             return (
               <button key={`${q.id}-${oi}`} onClick={() => setAnswers(a => ({ ...a, [q.id]: String(oi) }))}
-                className={`w-full text-left rounded-xl border p-3.5 text-sm transition-all ${on ? 'border-primary-300 bg-primary-500/15 text-white' : 'border-white/10 bg-ink-bg2 hover:border-primary-300/40'}`}>
+                className={`w-full text-left rounded-xl border p-3.5 text-sm transition-all ${on ? 'border-primary-400 bg-primary-500/15 text-ink-text font-semibold' : 'border-white/10 bg-ink-bg2 hover:border-primary-300/40'}`}>
                 <span className={`inline-grid place-items-center w-6 h-6 rounded-lg mr-2.5 text-xs font-bold ${on ? 'bg-primary-500 text-white' : 'bg-white/10 text-ink-muted'}`}>{String.fromCharCode(65 + oi)}</span>
                 {opt}
               </button>
@@ -435,12 +452,29 @@ export default function Practice() {
           )}
         </div>
 
+        {gradeError && (
+          <div className="mt-5 rounded-xl bg-error-500/10 border border-error-500/30 p-3.5 space-y-2.5">
+            <p className="text-xs text-error-300 flex items-start gap-2">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>{gradeError}</span>
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => finish(false)} disabled={grading}>
+                <RefreshCw size={12} /> Retry AI Grading
+              </button>
+              <button type="button" className="btn-ghost text-xs !py-1.5" onClick={() => finish(true)} disabled={grading}>
+                Submit with basic local check instead
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex justify-between mt-8">
           <button className="btn-ghost" disabled={idx === 0 || grading} onClick={() => setIdx(i => i - 1)}><ChevronLeft size={16} /> Previous</button>
           {idx < quiz.length - 1 ? (
             <button className="btn-primary" onClick={() => setIdx(i => i + 1)}>Next <ChevronRight size={16} /></button>
           ) : (
-            <button className="btn-primary" onClick={finish} disabled={grading}>
+            <button className="btn-primary" onClick={() => finish(false)} disabled={grading}>
               {grading ? <><Loader2 size={16} className="animate-spin" /> Grading…</> : <>Submit Quiz <CheckCircle2 size={16} /></>}
             </button>
           )}

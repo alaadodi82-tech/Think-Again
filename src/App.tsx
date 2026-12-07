@@ -1,13 +1,12 @@
-import { useState } from 'react';
+import { Component, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
   LayoutDashboard, Bot, Map as MapIcon, FlaskConical, Search, ClipboardList,
   TrendingUp, BookOpen, Layers, Settings, Brain, ChevronLeft, Menu, X,
-  Sun, Moon, Focus, PartyPopper, LogOut,
+  Sun, Moon, Focus, PartyPopper,
 } from 'lucide-react';
 import { useApp, type Page } from '@/context/AppContext';
 import { AppProvider } from '@/context/AppContext';
 import { Toasts } from '@/components/ui';
-import { AuthScreen } from '@/pages/Auth';
 import Dashboard from '@/pages/Dashboard';
 import Tutor from '@/pages/Tutor';
 import LearningMap from '@/pages/LearningMap';
@@ -31,48 +30,72 @@ const navItems: { page: Page; key: string; label: string; icon: typeof LayoutDas
   { page: 'tools', key: 'nav.tools', label: 'Learning Tools', icon: Layers },
 ];
 
-export default function App() {
-  return (
-    <AppProvider>
-      <AppShell />
-    </AppProvider>
-  );
-}
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
 
-function AppShell() {
-  const { page, go, sessionUser, authLoading, profile, profileLoading, signOut, theme, toggleTheme, focusMode, toggleFocusMode, playful, tr } = useApp();
-  const [collapsed, setCollapsed] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
 
-  if (authLoading || (sessionUser && profileLoading)) {
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[ThinkAgain] Render error:', error, info);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
     return (
-      <div className="min-h-screen grid place-items-center">
-        <div className="w-16 h-16 rounded-2xl bg-primary-500 grid place-items-center shadow-glow animate-float">
-          <Brain size={32} className="text-white" />
+      <div className="min-h-screen bg-ink-bg text-ink-text flex items-center justify-center p-6">
+        <div className="card p-6 max-w-md w-full space-y-4">
+          <h1 className="text-xl font-bold">Something went wrong</h1>
+          <p className="text-sm text-ink-muted">
+            {this.state.error.message || 'An unexpected display error occurred.'}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => window.location.reload()}
+            >
+              Reload page
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                try {
+                  window.localStorage.removeItem('thinkagain_workspace_profile_v1');
+                } catch {
+                  /* ignore */
+                }
+                window.location.reload();
+              }}
+            >
+              Reset workspace & reload
+            </button>
+          </div>
         </div>
       </div>
     );
   }
+}
 
-  if (!sessionUser) {
-    return (
-      <div className="min-h-screen bg-ink-bg">
-        <AuthScreen />
-        <Toasts />
-      </div>
-    );
-  }
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AppProvider>
+        <AppShell />
+      </AppProvider>
+    </AppErrorBoundary>
+  );
+}
 
-  if (!profile) {
-    // Signed in but the profile is missing/unreadable: show auth (which continues onboarding)
-    // rather than crashing the shell.
-    return (
-      <div className="min-h-screen bg-ink-bg">
-        <AuthScreen />
-        <Toasts />
-      </div>
-    );
-  }
+function AppShell() {
+  const { page, go, profile, theme, toggleTheme, focusMode, toggleFocusMode, playful, tr } = useApp();
+  const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
 
   const PageBody = {
     dashboard: Dashboard, tutor: Tutor, map: LearningMap, lab: Laboratory,
@@ -80,7 +103,8 @@ function AppShell() {
     textbooks: Textbooks, tools: Tools, settings: SettingsPage,
   }[page];
 
-  const initials = (profile.nickname || profile.full_name).slice(0, 2).toUpperCase();
+  const displayName = profile?.nickname || profile?.full_name || 'Student';
+  const initials = displayName.slice(0, 2).toUpperCase();
 
   return (
     <div className="min-h-screen bg-ink-bg flex">
@@ -102,7 +126,7 @@ function AppShell() {
               <p className="text-[10px] text-ink-muted mt-1">{tr('nav.tagline', 'Learn step by step')}</p>
             </div>
           )}
-          <button className="lg:hidden p-1.5 text-ink-muted hover:text-white" onClick={() => setMobileOpen(false)}><X size={18} /></button>
+          <button className="lg:hidden p-1.5 text-ink-muted hover:text-ink-text" onClick={() => setMobileOpen(false)} aria-label="Close navigation"><X size={18} /></button>
         </div>
 
         <nav className="flex-1 overflow-y-auto scrollbar-thin px-3 py-2 space-y-1">
@@ -116,7 +140,7 @@ function AppShell() {
                 onClick={() => { go(item.page); setMobileOpen(false); }}
                 title={itemLabel}
                 className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-all ${
-                  active ? 'bg-primary-500 text-white shadow-glow' : 'text-ink-muted hover:text-white hover:bg-white/5'
+                  active ? 'bg-primary-500 text-white shadow-glow' : 'text-ink-muted hover:text-ink-text hover:bg-white/5'
                 }`}
               >
                 <Icon size={19} className="shrink-0" />
@@ -129,7 +153,7 @@ function AppShell() {
         <div className="p-3 border-t border-white/10 space-y-1">
           <button
             onClick={() => { go('settings'); setMobileOpen(false); }}
-            className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-all ${page === 'settings' ? 'bg-primary-500 text-white' : 'text-ink-muted hover:text-white hover:bg-white/5'}`}
+            className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-all ${page === 'settings' ? 'bg-primary-500 text-white' : 'text-ink-muted hover:text-ink-text hover:bg-white/5'}`}
           >
             <Settings size={19} className="shrink-0" />
             {!collapsed && <span>{tr('nav.settings', 'Settings')}</span>}
@@ -140,14 +164,14 @@ function AppShell() {
             </div>
             {!collapsed && (
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-bold truncate">{profile.nickname}</p>
-                <p className="text-[11px] text-ink-muted truncate">{profile.grade}</p>
+                <p className="text-sm font-bold truncate">{displayName}</p>
+                <p className="text-[11px] text-ink-muted truncate">{profile?.grade ?? 'Grade 9'}</p>
               </div>
             )}
           </div>
           <button
             onClick={() => setCollapsed(c => !c)}
-            className="hidden lg:flex w-full items-center gap-3 rounded-xl px-3 py-2 text-xs font-semibold text-ink-muted hover:text-white hover:bg-white/5 transition-all"
+            className="hidden lg:flex w-full items-center gap-3 rounded-xl px-3 py-2 text-xs font-semibold text-ink-muted hover:text-ink-text hover:bg-white/5 transition-all"
           >
             <ChevronLeft size={16} className={`transition-transform ${collapsed ? 'rotate-180' : ''}`} />
             {!collapsed && 'Collapse'}
@@ -172,15 +196,13 @@ function AppShell() {
             >
               {focusMode ? <><Focus size={13} /> {tr('mode.focus', 'Focus')}</> : <><PartyPopper size={13} /> {tr('mode.playful', 'Playful')}</>}
             </button>
-            <button onClick={toggleTheme} className="btn-ghost !p-2.5" title="Toggle theme">
-              {theme === 'dark' ? <Moon size={17} /> : <Sun size={17} />}
-            </button>
             <button
+              onClick={toggleTheme}
               className="btn-ghost !p-2.5"
-              title="Sign out"
-              onClick={() => { signOut(); }}
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
             >
-              <LogOut size={17} />
+              {theme === 'dark' ? <Moon size={17} /> : <Sun size={17} />}
             </button>
           </div>
         </header>

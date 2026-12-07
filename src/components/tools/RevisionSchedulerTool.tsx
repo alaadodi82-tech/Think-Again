@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock, Plus, Sparkles, Loader2, CheckCircle2, Clock, AlertTriangle,
-  ChevronLeft, ChevronRight, Trash2, Calendar, Play, Layers, FileText, ClipboardList,
+  ChevronLeft, ChevronRight, Trash2, Calendar, Play, Layers, FileText, ClipboardList, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import TutorMarkdown from '@/components/TutorMarkdown';
 import { StatCard } from '@/components/ui';
-import { buildProfilePayload, postAiJson } from '@/lib/ai-client';
+import { buildProfilePayload, formatAiErrorMessage, postAiJson } from '@/lib/ai-client';
 import {
   classifyRevisionItem,
   computeNextSchedule,
@@ -61,11 +61,13 @@ export function RevisionSchedulerTool({ topic, subject, language }: RevisionSche
   // Active AI revision session state
   const [sessionItem, setSessionItem] = useState<RevisionScheduleItem | null>(null);
   const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [sessionData, setSessionData] = useState<RevisionSessionPayload | null>(null);
   const [sessionMode, setSessionMode] = useState<'summary' | 'flashcards' | 'quiz'>('summary');
   const [cardFlip, setCardFlip] = useState<Record<number, boolean>>({});
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
+  const sessionBusyRef = useRef(false);
 
   const todayKey = toLocalDateKey(new Date());
 
@@ -101,8 +103,11 @@ export function RevisionSchedulerTool({ topic, subject, language }: RevisionSche
   };
 
   const startSession = async (item: RevisionScheduleItem) => {
+    if (sessionBusyRef.current) return;
+    sessionBusyRef.current = true;
     setSessionItem(item);
     setSessionBusy(true);
+    setSessionError(null);
     setSessionData(null);
     setSessionMode('summary');
     setCardFlip({});
@@ -119,9 +124,11 @@ export function RevisionSchedulerTool({ topic, subject, language }: RevisionSche
       });
       setSessionData(data);
     } catch (err) {
-      toast({ text: err instanceof Error ? err.message : 'Could not prepare revision session.', tone: 'error' });
-      setSessionItem(null);
+      const msg = formatAiErrorMessage(err, 'Could not prepare revision session. Please try again.');
+      setSessionError(msg);
+      toast({ text: msg, tone: 'error' });
     } finally {
+      sessionBusyRef.current = false;
       setSessionBusy(false);
     }
   };
@@ -409,9 +416,24 @@ export function RevisionSchedulerTool({ topic, subject, language }: RevisionSche
             <button type="button" className="btn-ghost text-xs" onClick={() => setSessionItem(null)}>Close Session</button>
           </div>
 
-          {sessionBusy || !sessionData ? (
+          {sessionBusy ? (
             <div className="py-8 flex items-center justify-center gap-2 text-sm text-ink-muted">
               <Loader2 size={18} className="animate-spin text-primary-300" /> Preparing personalized refresher…
+            </div>
+          ) : sessionError || !sessionData ? (
+            <div className="rounded-xl bg-error-500/10 border border-error-500/30 p-4 space-y-3">
+              <p className="text-xs text-error-300 flex items-start gap-2">
+                <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                <span>{sessionError || 'Could not load revision session.'}</span>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="btn-secondary text-xs !py-1.5" onClick={() => startSession(sessionItem)}>
+                  <RefreshCw size={12} /> Retry Session
+                </button>
+                <button type="button" className="btn-ghost text-xs !py-1.5" onClick={() => setSessionItem(null)}>
+                  Close
+                </button>
+              </div>
             </div>
           ) : (
             <>

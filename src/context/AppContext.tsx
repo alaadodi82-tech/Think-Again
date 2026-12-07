@@ -3,8 +3,9 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  onAuthStateChange, loadProfile, createProfile, saveProfile, loadActivities, addActivity,
-  signOut as supabaseSignOut, type StudentProfile, type ActivityRecord,
+  onAuthStateChange, loadProfile, createProfile, saveProfile,
+  loadActivities, addActivity, loadUserMapProgress, saveUserMapProgress,
+  buildDefaultProfile, type StudentProfile, type ActivityRecord,
 } from '@/lib/supabase';
 import { learningMap, type MapNode, type NodeStatus } from '@/lib/content';
 import { isRtlLanguage, translateUi } from '@/lib/i18n';
@@ -50,12 +51,8 @@ interface Ctx {
   openTool: (intent: StudyLaunchIntent) => void;
   openPracticeFromMaterial: (params: NonNullable<StudyLaunchIntent['practiceQuizParams']>) => void;
   clearStudyIntent: () => void;
-  sessionUser: { id: string; email: string } | null;
-  authLoading: boolean;
-  signOut: () => Promise<void>;
-  profile: StudentProfile | null;
-  profileLoading: boolean;
-  saveOnboarding: (data: OnboardingData) => Promise<void>;
+  sessionUser: { id: string; email: string };
+  profile: StudentProfile;
   updateProfile: (patch: Partial<StudentProfile>) => Promise<void>;
   activities: ActivityRecord[];
   logActivity: (a: { kind: ActivityRecord['kind']; title: string; subject?: string; score?: number }) => Promise<void>;
@@ -74,14 +71,34 @@ interface Ctx {
   toasts: Toast[];
 }
 
-export interface OnboardingData {
-  nickname: string;
-  age: number;
-  grade: string;
-  country: string;
-  curriculum: string;
-  subjects: string[];
-  language: string;
+const LOCAL_PROFILE_KEY = 'thinkagain_workspace_profile_v1';
+
+function readCachedProfile(): StudentProfile | null {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StudentProfile> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const defaults = buildDefaultProfile();
+    return {
+      ...defaults,
+      ...parsed,
+      subjects: Array.isArray(parsed.subjects) ? parsed.subjects : defaults.subjects,
+      language: typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language : defaults.language,
+      theme: parsed.theme === 'light' || parsed.theme === 'dark' ? parsed.theme : defaults.theme,
+      focus_mode: typeof parsed.focus_mode === 'boolean' ? parsed.focus_mode : defaults.focus_mode,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProfile(p: StudentProfile): void {
+  try {
+    window.localStorage.setItem(LOCAL_PROFILE_KEY, JSON.stringify(p));
+  } catch {
+    /* ignore quota errors */
+  }
 }
 
 const AppCtx = createContext<Ctx | null>(null);
@@ -94,10 +111,11 @@ export function useApp(): Ctx {
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [page, setPage] = useState<Page>('dashboard');
-  const [sessionUser, setSessionUser] = useState<{ id: string; email: string } | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [profile, setProfile] = useState<StudentProfile | null>(null);
-  const [profileLoading, setProfileLoading] = useState(true);
+  const [sessionUser, setSessionUser] = useState<{ id: string; email: string }>({
+    id: 'guest-student',
+    email: 'student@thinkagain.local',
+  });
+  const [profile, setProfile] = useState<StudentProfile>(() => readCachedProfile() ?? buildDefaultProfile());
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
   const [activitiesLoading, setActivitiesLoading] = useState(true);
   const [map, setMap] = useState<MapNode[]>(learningMap);
@@ -106,53 +124,77 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastId = useRef(0);
 
-  // Real auth session — survives refresh (Supabase persists the session).
+  // Automatic workspace session — persists via HttpOnly cookie without a login screen.
   useEffect(() => {
     const unsub = onAuthStateChange(user => {
-      setSessionUser(user ? { id: user.id, email: user.email ?? '' } : null);
-      setAuthLoading(false);
-      if (!user) {
-        setProfile(null);
-        setProfileLoading(false);
-        setActivities([]);
-        setActivitiesLoading(false);
+      if (user) {
+        setSessionUser({ id: user.id, email: user.email ?? 'student@thinkagain.local' });
       }
     });
-    return unsub;
+    return () => unsub();
   }, []);
 
-  // Load per-user data whenever the signed-in user changes.
+  // Load workspace profile, activities, and map progress on mount / session resolution.
   useEffect(() => {
-    if (!sessionUser) return;
-    setProfileLoading(true);
+    let cancelled = false;
     setActivitiesLoading(true);
     (async () => {
       try {
         const p = await loadProfile(sessionUser.id);
-        setProfile(p);
+        if (!cancelled) {
+          if (p) {
+            setProfile(p);
+            writeCachedProfile(p);
+          } else {
+            const cached = readCachedProfile();
+            const initial = cached
+              ? { ...cached, user_id: sessionUser.id }
+              : buildDefaultProfile(sessionUser.id);
+            setProfile(initial);
+            createProfile(sessionUser.id, sessionUser.email, initial)
+              .then(saved => {
+                if (!cancelled) {
+                  setProfile(saved);
+                  writeCachedProfile(saved);
+                }
+              })
+              .catch(() => undefined);
+          }
+        }
       } catch {
-        setProfile(null);
-      } finally {
-        setProfileLoading(false);
+        /* keep cached/default profile */
       }
       try {
         const acts = await loadActivities();
-        setActivities(acts);
+        if (!cancelled) setActivities(acts);
       } catch {
-        setActivities([]);
+        if (!cancelled) setActivities([]);
       } finally {
-        setActivitiesLoading(false);
+        if (!cancelled) setActivitiesLoading(false);
+      }
+      try {
+        const savedMap = await loadUserMapProgress(sessionUser.id);
+        if (!cancelled && savedMap.length > 0) {
+          const byId = new Map(savedMap.map(m => [m.id, m]));
+          setMap(learningMap.map(node => {
+            const hit = byId.get(node.id);
+            return hit ? { ...node, status: hit.status, mastery: hit.mastery } : node;
+          }));
+        }
+      } catch {
+        /* keep default learning map */
       }
     })();
+    return () => { cancelled = true; };
   }, [sessionUser]);
 
-  const theme = (profile?.theme as 'dark' | 'light') ?? 'dark';
+  const theme = (profile.theme as 'dark' | 'light') ?? 'dark';
   useEffect(() => {
     document.documentElement.classList.toggle('light', theme === 'light');
-    const langCode = profile?.language?.trim() || 'en';
+    const langCode = profile.language?.trim() || 'en';
     document.documentElement.lang = langCode;
     document.documentElement.dir = isRtlLanguage(langCode) ? 'rtl' : 'ltr';
-  }, [theme, profile?.language]);
+  }, [theme, profile.language]);
 
   const toast = useCallback((m: ToastMsg) => {
     const id = ++toastId.current;
@@ -160,30 +202,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3800);
   }, []);
 
-  const saveOnboarding = useCallback(async (data: OnboardingData) => {
-    if (!sessionUser) throw new Error('You must be signed in');
-    const saved = await createProfile(sessionUser.id, sessionUser.email, {
-      nickname: data.nickname,
-      age: data.age,
-      grade: data.grade,
-      country: data.country,
-      curriculum: data.curriculum,
-      subjects: data.subjects,
-      language: data.language,
-    });
-    setProfile(saved);
-  }, [sessionUser]);
-
   const updateProfile = useCallback(async (patch: Partial<StudentProfile>) => {
-    if (!sessionUser || !profile) return;
-    setProfile(p => (p ? { ...p, ...patch } : p));
+    setProfile(prev => {
+      const next = { ...prev, ...patch, updated_at: new Date().toISOString() };
+      writeCachedProfile(next);
+      return next;
+    });
     try {
       const saved = await saveProfile(sessionUser.id, patch);
       setProfile(saved);
+      writeCachedProfile(saved);
     } catch {
-      toast({ text: 'Could not save your change', tone: 'error' });
+      /* local workspace cache stays updated even if remote save is unavailable */
     }
-  }, [sessionUser, profile, toast]);
+  }, [sessionUser.id]);
 
   const logActivity = useCallback(async (a: { kind: ActivityRecord['kind']; title: string; subject?: string; score?: number }) => {
     const local: ActivityRecord = {
@@ -202,12 +234,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setNodeStatus = useCallback((id: string, status: NodeStatus) => {
-    setMap(prev => prev.map(n => {
-      if (n.id !== id) return n;
-      const mastery = status === 'mastered' ? 90 : status === 'learning' ? 55 : status === 'revision' ? 40 : 0;
-      return { ...n, status, mastery };
-    }));
-  }, []);
+    setMap(prev => {
+      const next = prev.map(n => {
+        if (n.id !== id) return n;
+        const mastery = status === 'mastered' ? 90 : status === 'learning' ? 55 : status === 'revision' ? 40 : 0;
+        return { ...n, status, mastery };
+      });
+      saveUserMapProgress(
+        sessionUser.id,
+        next.map(n => ({ id: n.id, status: n.status, mastery: n.mastery })),
+      ).catch(() => undefined);
+      return next;
+    });
+  }, [sessionUser.id]);
 
   const go = useCallback((p: Page, anchor?: string) => {
     setPage(p);
@@ -231,45 +270,41 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setStudyIntent(null);
   }, []);
 
-  const signOut = useCallback(async () => {
-    await supabaseSignOut();
-    setProfile(null);
-    setActivities([]);
-    setPage('dashboard');
-  }, []);
-
   const toggleTheme = useCallback(() => {
     setProfile(p => {
-      if (!p) return p;
-      const next = p.theme === 'dark' ? 'light' : 'dark';
-      saveProfile(sessionUser!.id, { theme: next }).catch(() => undefined);
-      return { ...p, theme: next };
+      const nextTheme = p.theme === 'dark' ? 'light' : 'dark';
+      const updated = { ...p, theme: nextTheme, updated_at: new Date().toISOString() };
+      writeCachedProfile(updated);
+      saveProfile(sessionUser.id, { theme: nextTheme }).catch(() => undefined);
+      return updated;
     });
-  }, [sessionUser]);
+  }, [sessionUser.id]);
 
   const toggleFocusMode = useCallback(() => {
     setProfile(p => {
-      if (!p) return p;
-      saveProfile(sessionUser!.id, { focus_mode: !p.focus_mode }).catch(() => undefined);
-      return { ...p, focus_mode: !p.focus_mode };
+      const nextFocus = !p.focus_mode;
+      const updated = { ...p, focus_mode: nextFocus, updated_at: new Date().toISOString() };
+      writeCachedProfile(updated);
+      saveProfile(sessionUser.id, { focus_mode: nextFocus }).catch(() => undefined);
+      return updated;
     });
-  }, [sessionUser]);
+  }, [sessionUser.id]);
 
-  const t = useCallback((en: string, ar: string) => (isRtlLanguage(profile?.language) ? ar : en), [profile?.language]);
-  const tr = useCallback((key: string, fallback?: string) => translateUi(key, profile?.language, fallback), [profile?.language]);
+  const t = useCallback((en: string, ar: string) => (isRtlLanguage(profile.language) ? ar : en), [profile.language]);
+  const tr = useCallback((key: string, fallback?: string) => translateUi(key, profile.language, fallback), [profile.language]);
 
   const value = useMemo<Ctx>(() => ({
     page, go, studyIntent, openTool, openPracticeFromMaterial, clearStudyIntent,
-    sessionUser, authLoading, signOut,
-    profile, profileLoading, saveOnboarding, updateProfile,
+    sessionUser,
+    profile, updateProfile,
     activities, logActivity, activitiesLoading,
     map, setNodeStatus, mapAnchor,
     theme, toggleTheme,
-    focusMode: profile?.focus_mode ?? false,
+    focusMode: profile.focus_mode ?? false,
     toggleFocusMode,
-    playful: !(profile?.focus_mode ?? false),
+    playful: !(profile.focus_mode ?? false),
     t, tr, toast, toasts,
-  }), [page, go, studyIntent, openTool, openPracticeFromMaterial, clearStudyIntent, sessionUser, authLoading, signOut, profile, profileLoading, saveOnboarding, updateProfile, activities, logActivity, activitiesLoading, map, setNodeStatus, mapAnchor, theme, toggleTheme, toggleFocusMode, t, tr, toast, toasts]);
+  }), [page, go, studyIntent, openTool, openPracticeFromMaterial, clearStudyIntent, sessionUser, profile, updateProfile, activities, logActivity, activitiesLoading, map, setNodeStatus, mapAnchor, theme, toggleTheme, toggleFocusMode, t, tr, toast, toasts]);
 
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }

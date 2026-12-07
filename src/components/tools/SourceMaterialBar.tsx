@@ -4,7 +4,7 @@ import { useApp } from '@/context/AppContext';
 import { subjectOptions } from '@/lib/content';
 import { buildAvailableSubjects, languageOptions } from '@/lib/i18n';
 import { extractStudyDocument, trimMaterialForPrompt } from '@/lib/doc-extract';
-import { loadTextbooks, type TextbookRecord } from '@/lib/textbooks';
+import { MAX_SIZE_MB, loadTextbooks, type TextbookRecord } from '@/lib/textbooks';
 import { loadChunks } from '@/lib/supabase';
 
 export interface SourceMaterialBarProps {
@@ -45,6 +45,7 @@ export function SourceMaterialBar({
   const [showCustomLang, setShowCustomLang] = useState(false);
   const [customLang, setCustomLang] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
 
   const [booksOpen, setBooksOpen] = useState(false);
   const [booksLoading, setBooksLoading] = useState(false);
@@ -57,8 +58,11 @@ export function SourceMaterialBar({
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
     setUploading(true);
+    setUploadStatus(`Preparing "${file.name}"…`);
     try {
-      const extracted = await extractStudyDocument(file);
+      const extracted = await extractStudyDocument(file, (_pct, detail) => {
+        setUploadStatus(detail);
+      });
       onSourceChange(extracted.text, extracted.sourceName);
       if (!topic.trim()) onTopicChange(extracted.title);
       toast({
@@ -69,6 +73,7 @@ export function SourceMaterialBar({
       toast({ text: err instanceof Error ? err.message : 'Could not read document.', tone: 'error' });
     } finally {
       setUploading(false);
+      setUploadStatus(null);
       if (fileRef.current) fileRef.current.value = '';
     }
   };
@@ -231,6 +236,10 @@ export function SourceMaterialBar({
               <BookOpen size={13} />
               From My Textbooks
             </button>
+
+            <span className="text-[11px] text-ink-muted">
+              {uploadStatus || `PDF & docs up to ${MAX_SIZE_MB} MB`}
+            </span>
           </div>
 
           {sourceText.trim() && (
@@ -245,7 +254,7 @@ export function SourceMaterialBar({
                   onSourceChange('', '');
                   setShowPaste(false);
                 }}
-                className="hover:text-white"
+                className="hover:text-ink-text"
               >
                 <X size={12} />
               </button>

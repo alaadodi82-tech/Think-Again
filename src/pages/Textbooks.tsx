@@ -7,9 +7,11 @@ import { useApp } from '@/context/AppContext';
 import { PageHeader, Progress } from '@/components/ui';
 import PdfViewer from '@/components/PdfViewer';
 import {
-  validateFile, uploadTextbook, processTextbook, loadTextbooks, deleteTextbook,
+  MAX_SIZE_MB, validateFile, uploadTextbook, processTextbook, loadTextbooks, deleteTextbook,
   saveLastPage, type TextbookRecord,
 } from '@/lib/textbooks';
+import { subjectOptions } from '@/lib/content';
+import { buildAvailableSubjects } from '@/lib/i18n';
 
 type Phase = 'idle' | 'selected' | 'uploading' | 'processing' | 'ready' | 'failed';
 const PHASE_LABEL: Record<Phase, string> = {
@@ -29,18 +31,20 @@ export default function Textbooks() {
   const [dragOver, setDragOver] = useState(false);
   const [phase, setPhase] = useState<Phase>('idle');
   const [pct, setPct] = useState(0);
+  const [statusDetail, setStatusDetail] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [subject, setSubject] = useState(profile?.subjects[0] ?? 'Biology');
   const [preview, setPreview] = useState<TextbookRecord | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const allSubjects = buildAvailableSubjects(profile?.subjects, subjectOptions);
 
   useEffect(() => {
     loadTextbooks().then(setBooks).catch(() => undefined).finally(() => setLoading(false));
   }, []);
 
   const reset = () => {
-    setPhase('idle'); setPct(0); setError(null); setPendingFile(null);
+    setPhase('idle'); setPct(0); setStatusDetail(''); setError(null); setPendingFile(null);
   };
 
   const accept = (file: File | undefined | null) => {
@@ -63,17 +67,24 @@ export default function Textbooks() {
   const startUpload = async () => {
     if (!pendingFile) return;
     setPhase('uploading');
-    setPct(5);
+    setPct(4);
+    setStatusDetail('Starting upload…');
     try {
       const rec = await uploadTextbook(
         pendingFile,
         { subject, grade: profile?.grade ?? '', curriculum: profile?.curriculum ?? '' },
         p => setPct(p),
+        d => setStatusDetail(d),
       );
       setBooks(prev => [rec, ...prev]);
       setPhase('processing');
       try {
-        const done = await processTextbook(rec, p => setPct(p));
+        const done = await processTextbook(
+          rec,
+          p => setPct(p),
+          pendingFile,
+          d => setStatusDetail(d),
+        );
         setBooks(prev => prev.map(b => (b.id === done.id ? done : b)));
         setPhase('ready');
         toast({ text: `"${done.title}" uploaded and indexed: ${done.chapters} chapters found.`, tone: 'success' });
@@ -117,7 +128,7 @@ export default function Textbooks() {
         <button className="btn-primary mt-3" onClick={() => fileInput.current?.click()} disabled={phase === 'uploading' || phase === 'processing'}>
           {phase === 'uploading' ? 'Uploading…' : phase === 'processing' ? 'Indexing…' : 'Upload Textbook'}
         </button>
-        <p className="mt-3 text-xs text-ink-muted">PDF only · up to 50 MB</p>
+        <p className="mt-3 text-xs text-ink-muted">PDF only · up to {MAX_SIZE_MB} MB</p>
 
         <div className="max-w-md mx-auto mt-6 text-left">
           <p className={`text-xs font-semibold mb-2 ${phase === 'failed' ? 'text-error-300' : phase === 'ready' ? 'text-success-300' : 'text-ink-muted'}`}>
@@ -136,7 +147,7 @@ export default function Textbooks() {
               <div>
                 <label className="label">Subject</label>
                 <select className="select !py-2 text-sm" value={subject} onChange={e => setSubject(e.target.value)}>
-                  {(profile?.subjects ?? ['Biology']).map(s => <option key={s}>{s}</option>)}
+                  {allSubjects.map(s => <option key={s}>{s}</option>)}
                 </select>
               </div>
               <div className="flex gap-2">
@@ -148,8 +159,10 @@ export default function Textbooks() {
 
           {(phase === 'uploading' || phase === 'processing') && (
             <div className="space-y-2">
-              <Progress value={pct} />
-              <p className="text-xs text-ink-muted">{phase === 'uploading' ? 'Transferring your PDF to secure storage…' : 'Reading the PDF and extracting chapters and headings…'}</p>
+              <Progress value={pct} showLabel />
+              <p className="text-xs text-ink-muted">
+                {statusDetail || (phase === 'uploading' ? 'Transferring your PDF to secure storage…' : 'Reading the PDF and extracting chapters and headings…')}
+              </p>
             </div>
           )}
 
